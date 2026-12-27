@@ -238,28 +238,14 @@ resolve_pytorch_stack() {
     esac
 }
 
-# Detect shell and config file
-DETECTED_SHELL="Unknown"
-SHELL_CONFIG_FILE=""
-if [ -n "$BASH_VERSION" ]; then
-    DETECTED_SHELL="bash"
-    SHELL_CONFIG_FILE="~/.bashrc"
-elif [ -n "$ZSH_VERSION" ]; then
-    DETECTED_SHELL="zsh"
-    SHELL_CONFIG_FILE="~/.zshrc"
-elif [[ "$SHELL" == *"fish"* ]]; then
-    DETECTED_SHELL="fish"
-    SHELL_CONFIG_FILE="~/.config/fish/config.fish"
-elif [[ "$SHELL" == *"bash"* ]]; then
-    DETECTED_SHELL="bash"
-    SHELL_CONFIG_FILE="~/.bashrc"
-elif [[ "$SHELL" == *"zsh"* ]]; then
-    DETECTED_SHELL="zsh"
-    SHELL_CONFIG_FILE="~/.zshrc"
-else
-    DETECTED_SHELL="$(basename "$SHELL" 2>/dev/null || echo "Unknown")"
-    SHELL_CONFIG_FILE="~/.profile"
-fi
+# The installer runs in Bash even when the user's login shell is Fish or Zsh.
+DETECTED_SHELL=${SHELL##*/}
+case "$DETECTED_SHELL" in
+    bash) SHELL_CONFIG_FILE="$HOME/.bashrc" ;;
+    zsh) SHELL_CONFIG_FILE="$HOME/.zshrc" ;;
+    fish) SHELL_CONFIG_FILE="$HOME/.config/fish/config.fish" ;;
+    *) SHELL_CONFIG_FILE="$HOME/.profile" ;;
+esac
 
 alias_name_exists() {
     local candidate="$1"
@@ -346,6 +332,7 @@ INPUT_ALIAS="$DEFAULT_ALIAS"
 if [ "$CONFIG_MODE" = "easy" ]; then
     echo "Easy configuration (Enter accepts the config value; - preserves a setting)."
     if $MANAGE_PYTORCH; then
+        channel=""
         while true; do
             prompt_text channel "Hardware backend or wheel channel (NVIDIA/ROCm/CPU)" "$PYTORCH_WHEEL_VARIANT"
             if [[ "$channel" == - ]]; then MANAGE_PYTORCH=false; break; fi
@@ -447,6 +434,7 @@ fi
 
 # Resolve storage once, using the selected platform settings.
 VENV_PATH="$BASE_PATH/comfy_env"
+VENV_PYTHON="$VENV_PATH/bin/python"
 COMFYUI_PARENT_DIR="$BASE_PATH"
 USER_MODELS_PATH=$(resolve_shared_path "$USER_MODELS_PATH" models "$SYMLINK_MODELS")
 USER_INPUT_PATH=$(resolve_shared_path "$USER_INPUT_PATH" input "$SYMLINK_INPUT")
@@ -498,10 +486,16 @@ if (( ${#PACKAGE_EXCLUDES[@]} )); then
     MCP_POLICY_ARGS+=(--preserve-file "$RUN_TMP/excludes.txt")
     UV_POLICY_ARGS+=(--excludes "$RUN_TMP/excludes.txt")
 fi
-install_packages() { uv pip install "${UV_POLICY_ARGS[@]}" "$@"; }
+install_packages() { uv pip install --python "$VENV_PYTHON" "${UV_POLICY_ARGS[@]}" "$@"; }
+uninstall_packages() { uv pip uninstall --python "$VENV_PYTHON" "$@"; }
+
+reconcile_onnx() {
+    "$VENV_PYTHON" -I "$SUPPORT" reconcile-onnx "$RUN_TMP" "${UV_POLICY_ARGS[@]}"
+}
 
 enforce_package_pins() {
     (( ${#MANAGED_PINS[@]} )) || return 0
+    if [[ -f "$RUN_TMP/onnx-managed" ]]; then reconcile_onnx; fi
     install_packages "$@" "${MANAGED_PINS[@]}"
     "$VENV_PATH/bin/python" "$SUPPORT" verify "${MANAGED_PINS[@]}"
 }
@@ -517,7 +511,7 @@ remove_flash_attention() {
     fi
     if distribution_installed flash-attn; then
         echo "Removing incompatible Flash Attention installation..."
-        uv pip uninstall flash-attn >/dev/null 2>&1 || true
+        uninstall_packages flash-attn >/dev/null 2>&1 || true
     fi
 }
 
@@ -656,7 +650,7 @@ install_sage_attention_fallback() {
     fi
 
     warn "SageAttention fallback installation failed; SageAttention is unavailable."
-    uv pip uninstall sageattention >/dev/null 2>&1 || true
+    uninstall_packages sageattention >/dev/null 2>&1 || true
     return 1
 }
 
@@ -693,7 +687,7 @@ install_sage_attention() {
             existing_fallback_usable=true
         else
             echo "Removing incompatible SageAttention installation..."
-            uv pip uninstall sageattention >/dev/null 2>&1 || true
+            uninstall_packages sageattention >/dev/null 2>&1 || true
         fi
     fi
 
@@ -834,11 +828,11 @@ echo "  Launch Arguments: ${COMFYUI_LAUNCH_ARGS:-None}"
 echo ""
 echo "  Custom shared paths: $USE_CUSTOM_SHARED_PATHS"
 echo "  Directory Sharing:"
-echo "    Models:       $(sharing_summary $SYMLINK_MODELS $MANAGE_SYMLINK_MODELS "$USER_MODELS_PATH")"
-echo "    Input:        $(sharing_summary $SYMLINK_INPUT $MANAGE_SYMLINK_INPUT "$USER_INPUT_PATH")"
-echo "    Output:       $(sharing_summary $SYMLINK_OUTPUT $MANAGE_SYMLINK_OUTPUT "$USER_OUTPUT_PATH")"
-echo "    User Data:    $(sharing_summary $SYMLINK_USER $MANAGE_SYMLINK_USER "$USER_USERDATA_PATH")"
-echo "    Custom Nodes: $(sharing_summary $SYMLINK_CUSTOM_NODES $MANAGE_SYMLINK_CUSTOM_NODES "$USER_CUSTOM_NODES_PATH")"
+echo "    Models:       $(sharing_summary "$SYMLINK_MODELS" "$MANAGE_SYMLINK_MODELS" "$USER_MODELS_PATH")"
+echo "    Input:        $(sharing_summary "$SYMLINK_INPUT" "$MANAGE_SYMLINK_INPUT" "$USER_INPUT_PATH")"
+echo "    Output:       $(sharing_summary "$SYMLINK_OUTPUT" "$MANAGE_SYMLINK_OUTPUT" "$USER_OUTPUT_PATH")"
+echo "    User Data:    $(sharing_summary "$SYMLINK_USER" "$MANAGE_SYMLINK_USER" "$USER_USERDATA_PATH")"
+echo "    Custom Nodes: $(sharing_summary "$SYMLINK_CUSTOM_NODES" "$MANAGE_SYMLINK_CUSTOM_NODES" "$USER_CUSTOM_NODES_PATH")"
 echo "=========================================="
 echo ""
 
@@ -917,7 +911,7 @@ $MANAGE_LAUNCHER || echo " 12) Launchers are preserved"
 echo ""
 echo "  a) All steps (default)"
 echo ""
-read -p "Your selection [a]: " STEP_SELECTION
+read -r -p "Your selection [a]: " STEP_SELECTION
 STEP_SELECTION=${STEP_SELECTION:-a}
 
 # Initialize step flags
@@ -1087,8 +1081,15 @@ fi
 # ============================================================================
 # Activate existing virtual environment if present
 # ============================================================================
-# If running environment-dependent steps without step 1, activate the existing venv.
-if [ -d "$VENV_PATH" ] && [ -f "$VENV_PATH/bin/activate" ]; then
+# Check the actual environment before changing pyenv settings or packages.
+if [[ -e "$VENV_PATH" || -L "$VENV_PATH" ]]; then
+    if [[ ! -x "$VENV_PYTHON" || ! -f "$VENV_PATH/bin/activate" ]]; then
+        echo "Incomplete virtual environment at $VENV_PATH. Check BASE_PATH or choose a new location." >&2
+        exit 1
+    fi
+    expected_version=""
+    if $STEP_1; then CURRENT_STEP="step 1"; expected_version="$PYTHON_VERSION"; fi
+    "$VENV_PYTHON" -I "$SUPPORT" check-env "$VENV_PATH" "$expected_version"
     if ! $STEP_1; then
         echo "Found existing virtual environment at $VENV_PATH"
         echo "Activating virtual environment..."
@@ -1184,15 +1185,9 @@ if ! command -v pyenv &> /dev/null; then
     
     echo "✓ pyenv configured successfully"
     
-    # Detect shell config file
-    if [ -n "$BASH_VERSION" ]; then
-        SHELL_CONFIG="$HOME/.bashrc"
-    elif [ -n "$ZSH_VERSION" ]; then
-        SHELL_CONFIG="$HOME/.zshrc"
-    else
-        SHELL_CONFIG="$HOME/.profile"
-    fi
-    
+    # pyenv init below uses Bash syntax.
+    SHELL_CONFIG="$HOME/.bashrc"
+
     # Check if pyenv initialization is already in config
     if [ -f "$SHELL_CONFIG" ] && grep -q 'PYENV_ROOT' "$SHELL_CONFIG"; then
         echo "✓ pyenv already configured in $SHELL_CONFIG"
@@ -1233,17 +1228,22 @@ cd -- "$BASE_PATH"
 pyenv local "$PYTHON_VERSION"
 
 # Verify Python version
-CURRENT_PYTHON=$(python --version 2>&1 | awk '{print $2}')
+PYENV_PYTHON=$(pyenv which python)
+CURRENT_PYTHON=$("$PYENV_PYTHON" -I -c 'import platform; print(platform.python_version())')
+if [[ "$CURRENT_PYTHON" != "$PYTHON_VERSION" && "$CURRENT_PYTHON" != "$PYTHON_VERSION".* ]]; then
+    echo "Expected Python $PYTHON_VERSION, but $PYENV_PYTHON reported $CURRENT_PYTHON." >&2
+    exit 1
+fi
 echo "✓ Using Python $CURRENT_PYTHON"
 
 # Extract Python version for wheel compatibility (e.g., 3.12.10 -> cp312)
-PYTHON_MAJOR_MINOR=$(python -c 'import sys; print(f"{sys.version_info.major}{sys.version_info.minor}")')
+PYTHON_MAJOR_MINOR=$("$PYENV_PYTHON" -I -c 'import sys; print(f"{sys.version_info.major}{sys.version_info.minor}")')
 PYTHON_WHEEL_TAG="cp${PYTHON_MAJOR_MINOR}"
 echo "✓ Python wheel tag: $PYTHON_WHEEL_TAG"
 
 # Validate Python version compatibility
 SUPPORTED_VERSIONS=("cp310" "cp311" "cp312" "cp313" "cp314")
-if [[ ! " ${SUPPORTED_VERSIONS[@]} " =~ " ${PYTHON_WHEEL_TAG} " ]]; then
+if [[ " ${SUPPORTED_VERSIONS[*]} " != *" ${PYTHON_WHEEL_TAG} "* ]]; then
     warn "WARNING: Python ${CURRENT_PYTHON} (${PYTHON_WHEEL_TAG}) may not have prebuilt wheels"
     echo "   Supported versions: Python 3.10, 3.11, 3.12, 3.13, 3.14"
     echo "   Installation will attempt fallback methods but may take longer or fail"
@@ -1260,7 +1260,8 @@ fi
 # Check if venv exists, create if not
 if [ ! -d "$VENV_PATH" ]; then
     echo "[1/13] Creating virtual environment at $VENV_PATH..."
-    python -m venv "$VENV_PATH"
+    "$PYENV_PYTHON" -I -m venv "$VENV_PATH"
+    "$VENV_PYTHON" -I "$SUPPORT" check-env "$VENV_PATH" "$PYTHON_VERSION"
     echo "✓ Virtual environment created"
 else
     echo "✓ Virtual environment already exists at $VENV_PATH"
@@ -1273,7 +1274,10 @@ echo "✓ Virtual environment activated"
 
 # Install uv (ultra-fast pip replacement)
 echo "Installing uv package manager..."
-pip install --upgrade uv
+if ! "$VENV_PYTHON" -I -m pip --version >/dev/null 2>&1; then
+    "$VENV_PYTHON" -I -m ensurepip --upgrade
+fi
+"$VENV_PYTHON" -I -m pip install --upgrade uv
 echo "✓ uv installed successfully"
 
 fi  # End STEP_1
@@ -1295,7 +1299,7 @@ installed_distribution_version() {
     "$VENV_PATH/bin/python" -c 'import importlib.metadata,sys; print(importlib.metadata.version(sys.argv[1]))' "$distribution" 2>/dev/null
 }
 
-if $METADATA_REQUIRED; then
+if $METADATA_REQUIRED || { $STEP_12 && ! $MANAGE_PYTORCH; }; then
     PYTHON_WHEEL_TAG=$(python -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")')
     if ! $MANAGE_PYTORCH; then
         PYTORCH_FULL_VERSION=$(installed_distribution_version torch || echo "0+preserve")
@@ -1331,6 +1335,18 @@ fi
     for pin in "${PACKAGE_PINS[@]}"; do printf '%s\n' "$pin"; done
     printf '%s\n' "torch==$PYTORCH_FULL_VERSION" "torchvision==$TORCHVISION_FULL_VERSION" "torchaudio==$TORCHAUDIO_FULL_VERSION"
 } > "$CONSTRAINTS_FILE"
+
+if $METADATA_REQUIRED; then
+    { for pin in "${MANAGED_PINS[@]}"; do printf '%s\n' "$pin"; done; } > "$RUN_TMP/managed.txt"
+    "$VENV_PYTHON" -I "$SUPPORT" prepare-onnx "$HARDWARE_BACKEND" "$RUN_TMP" "${PACKAGE_EXCLUDES[@]}"
+    ONNX_RUNTIME=$(< "$RUN_TMP/onnx.txt")
+    mapfile -t MANAGED_PINS < "$RUN_TMP/managed.txt"
+    UV_POLICY_ARGS+=(--excludes "$RUN_TMP/onnx-excludes.txt")
+    MCP_POLICY_ARGS+=(--excludes "$RUN_TMP/onnx-excludes.txt")
+    for name in onnxruntime onnxruntime-gpu; do
+        [[ "$name" == "$ONNX_RUNTIME" ]] || unset 'package_names[$name]'
+    done
+fi
 
 # [2/13] Install PyTorch
 # ============================================================================
@@ -1419,10 +1435,12 @@ echo ""
 # Install packages that may pull wrong dependencies (install early to override later)
 echo "Installing face recognition and runtime libraries..."
 echo "Using package constraints from $SETTINGS_FILE"
+if [[ -n "$ONNX_RUNTIME" ]]; then
+    reconcile_onnx
+    install_packages "$ONNX_RUNTIME"
+fi
 install_packages facexlib
 install_packages insightface
-install_packages onnxruntime
-install_packages onnxruntime-gpu
 install_packages comfy-cli
 install_packages "bitsandbytes>=0.46.1"
 install_packages tensorflow
@@ -1718,9 +1736,9 @@ clone_if_missing() {
     legacy_disabled_match=""
 
     if [ -d "$CUSTOM_NODES_DIR/.disabled" ]; then
-        disabled_match=$(find "$CUSTOM_NODES_DIR/.disabled" -mindepth 1 -maxdepth 1 -type d -iname "$repo_name" -print -quit 2>/dev/null || true)
+        disabled_match=$(find -H "$CUSTOM_NODES_DIR/.disabled" -mindepth 1 -maxdepth 1 -type d -iname "$repo_name" -print -quit 2>/dev/null || true)
     fi
-    legacy_disabled_match=$(find "$CUSTOM_NODES_DIR" -mindepth 1 -maxdepth 1 -type d -iname "${repo_name}.disabled" -print -quit 2>/dev/null || true)
+    legacy_disabled_match=$(find -H "$CUSTOM_NODES_DIR" -mindepth 1 -maxdepth 1 -type d -iname "${repo_name}.disabled" -print -quit 2>/dev/null || true)
 
     if [ -d "$repo_name/.git" ]; then
         echo "✓ $repo_name already exists"
@@ -1849,7 +1867,7 @@ if [ "$HARDWARE_BACKEND" = "nvidia" ]; then
 else
     echo "ℹ️  Removing CUDA-only attention accelerators for $HARDWARE_BACKEND"
     remove_flash_attention
-    if [[ ! -v 'package_names[sageattention]' ]]; then uv pip uninstall sageattention >/dev/null 2>&1 || true; fi
+    if [[ ! -v 'package_names[sageattention]' ]]; then uninstall_packages sageattention >/dev/null 2>&1 || true; fi
 fi
 
 
@@ -1899,6 +1917,10 @@ fi
 # ============================================================================
 # [12/13] Configure Shell Aliases
 # ============================================================================
+launcher_args() {
+    "$VENV_PYTHON" -I "$SUPPORT" launcher-args "$1" "$HARDWARE_BACKEND" "$COMFYUI_LAUNCH_ARGS"
+}
+
 if $STEP_12; then
     CURRENT_STEP="step 12"
 
@@ -1912,7 +1934,8 @@ echo ""
 COMFYUI_DIR="${COMFYUI_DIR:-${COMFYUI_PARENT_DIR}/${COMFYUI_DIR_NAME}}"
 
 LAUNCHER_SCRIPT="$COMFYUI_PARENT_DIR/start_${COMFYUI_ALIAS}.sh"
-LAUNCH_ARG_WORDS=$("$VENV_PATH/bin/python" "$SUPPORT" launcher-args linux "$COMFYUI_LAUNCH_ARGS")
+LAUNCH_ARG_WORDS=$(launcher_args linux)
+printf -v PYTHON_WORD '%q' "$VENV_PYTHON"
 printf -v ACTIVATE_WORD '%q' "$VENV_PATH/bin/activate"
 printf -v COMFY_DIR_WORD '%q' "$COMFYUI_DIR"
 FRONTEND_REQUIREMENT=""
@@ -1929,13 +1952,13 @@ print_shell_alias() {
 # Function to add or update aliases in a bash/zsh config file.
 add_bash_aliases() {
     local config_file="$1"
-    local config_name="$2"
+    local config_name="$config_file"
     local added=0
     local alias_comment alias_definition alias_command="source $ACTIVATE_WORD"
 
     if [[ -n "$FRONTEND_REQUIREMENT" ]]; then
         alias_comment="# ComfyUI: ${COMFYUI_ALIAS} -> $COMFYUI_DIR (frontend $COMFYUI_FRONTEND_VERSION)"
-        alias_command+=" && command python -m uv pip install -q --no-deps $FRONTEND_REQUIREMENT"
+        alias_command+=" && command python -m uv pip install -q --no-deps --python $PYTHON_WORD $FRONTEND_REQUIREMENT"
     else
         alias_comment="# ComfyUI: ${COMFYUI_ALIAS} -> $COMFYUI_DIR"
     fi
@@ -2000,14 +2023,15 @@ add_bash_aliases() {
 add_fish_functions() {
     local config_file="$1"
     local added=0
-    local function_comment function_body fish_activate fish_checkout fish_args
-    fish_activate=$("$VENV_PATH/bin/python" "$SUPPORT" launcher-args fish "" "$VENV_PATH/bin/activate.fish")
-    fish_checkout=$("$VENV_PATH/bin/python" "$SUPPORT" launcher-args fish "" "$COMFYUI_DIR")
-    fish_args=$("$VENV_PATH/bin/python" "$SUPPORT" launcher-args fish "$COMFYUI_LAUNCH_ARGS")
+    local function_comment function_body fish_activate fish_checkout fish_args fish_python
+    fish_activate=$("$VENV_PYTHON" "$SUPPORT" launcher-args fish literal "" "$VENV_PATH/bin/activate.fish")
+    fish_checkout=$("$VENV_PYTHON" "$SUPPORT" launcher-args fish literal "" "$COMFYUI_DIR")
+    fish_python=$("$VENV_PYTHON" "$SUPPORT" launcher-args fish literal "" "$VENV_PYTHON")
+    fish_args=$(launcher_args fish)
     function_body=$(
         printf 'function %s\n    source %s; or return\n' "$COMFYUI_ALIAS" "$fish_activate"
         if [[ -n "$FRONTEND_REQUIREMENT" ]]; then
-            printf '    command python -m uv pip install -q --no-deps %s; or return\n' "$FRONTEND_REQUIREMENT"
+            printf '    command python -m uv pip install -q --no-deps --python %s %s; or return\n' "$fish_python" "$FRONTEND_REQUIREMENT"
         fi
         printf '    cd -- %s; or return\n' "$fish_checkout"
         printf '    command python main.py%s $argv\nend\n' "${fish_args:+ $fish_args}"
@@ -2104,9 +2128,9 @@ if [ -f "$HOME/.bashrc" ] || [[ "$SHELL" == *"bash"* ]]; then
         touch "$HOME/.bashrc"
         echo "  Created $HOME/.bashrc"
     fi
-    add_bash_aliases "$HOME/.bashrc" "~/.bashrc"
+    add_bash_aliases "$HOME/.bashrc"
     CONFIGS_UPDATED=$((CONFIGS_UPDATED + 1))
-    CONFIGURED_SHELLS="${CONFIGURED_SHELLS}~/.bashrc "
+    CONFIGURED_SHELLS="${CONFIGURED_SHELLS}$HOME/.bashrc "
     echo ""
 fi
 
@@ -2117,9 +2141,9 @@ if [ -f "$HOME/.zshrc" ] || [[ "$SHELL" == *"zsh"* ]]; then
         touch "$HOME/.zshrc"
         echo "  Created $HOME/.zshrc"
     fi
-    add_bash_aliases "$HOME/.zshrc" "~/.zshrc"
+    add_bash_aliases "$HOME/.zshrc"
     CONFIGS_UPDATED=$((CONFIGS_UPDATED + 1))
-    CONFIGURED_SHELLS="${CONFIGURED_SHELLS}~/.zshrc "
+    CONFIGURED_SHELLS="${CONFIGURED_SHELLS}$HOME/.zshrc "
     echo ""
 fi
 
@@ -2133,7 +2157,7 @@ if [ -f "$HOME/.config/fish/config.fish" ] || [[ "$SHELL" == *"fish"* ]]; then
     fi
     add_fish_functions "$HOME/.config/fish/config.fish"
     CONFIGS_UPDATED=$((CONFIGS_UPDATED + 1))
-    CONFIGURED_SHELLS="${CONFIGURED_SHELLS}~/.config/fish/config.fish "
+    CONFIGURED_SHELLS="${CONFIGURED_SHELLS}$HOME/.config/fish/config.fish "
     echo ""
 fi
 
@@ -2144,8 +2168,8 @@ if [ $CONFIGS_UPDATED -eq 0 ]; then
         touch "$HOME/.profile"
         echo "  Created $HOME/.profile"
     fi
-    add_bash_aliases "$HOME/.profile" "~/.profile"
-    CONFIGURED_SHELLS="~/.profile"
+    add_bash_aliases "$HOME/.profile"
+    CONFIGURED_SHELLS="$HOME/.profile"
     echo ""
 fi
 
@@ -2297,6 +2321,7 @@ if $STEP_13; then
             warn "Nunchaku is installed but failed its import probe."
         fi
     fi
+    "$VENV_PYTHON" -I "$SUPPORT" check-onnx || warn "ONNX Runtime import or provider verification failed."
     if distribution_installed sageattention; then
         if sage_attention_is_modern && verify_sage_attention; then
             echo "✓ SageAttention verification"
@@ -2392,7 +2417,12 @@ if grep -q "alias ${COMFYUI_ALIAS}=" "$HOME/.bashrc" 2>/dev/null || \
     echo "  Venv alias:  ${ENVACT_ALIAS}"
 fi
 if [ -x "$VENV_PATH/bin/python" ] && [ -f "$COMFYUI_DIR/main.py" ]; then
-    echo "  Manual: source $VENV_PATH/bin/activate && cd $COMFYUI_DIR && python main.py $COMFYUI_LAUNCH_ARGS"
+    if $STEP_12 || LAUNCH_ARG_WORDS=$(launcher_args linux); then
+        printf '  Manual: source %q && cd %q && command python main.py %s\n' \
+            "$VENV_PATH/bin/activate" "$COMFYUI_DIR" "$LAUNCH_ARG_WORDS"
+    else
+        warn "Check COMFYUI_LAUNCH_ARGS before launching ComfyUI."
+    fi
 else
     echo "  No verified launcher for the configured checkout was found in this run."
 fi

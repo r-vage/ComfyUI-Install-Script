@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-installation-script"
-version = "0.15.1"
+version = "0.15.2"
 description = "Cross-platform installation scripts (Linux bash + Windows PowerShell) for setting up isolated ComfyUI environments with shared models, input, output, user data, and custom_nodes folders across multiple ComfyUI versions."
 license = { text = "MIT" }
 readme = "README.md"
@@ -20,5 +20,5 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/r-vage/ComfyUI-Installation-Script-for-Linux"
-Issues = "https://github.com/r-vage/ComfyUI-Installation-Script-for-Linux/issues"
+Repository = "https://github.com/r-vage/ComfyUI-Install-Script"
+Issues = "https://github.com/r-vage/ComfyUI-Install-Script/issues"

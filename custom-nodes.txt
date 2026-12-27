@@ -1,8 +1,6 @@
 # Core Extensions
 https://github.com/Comfy-Org/ComfyUI-Manager.git
-https://github.com/r-vage/ComfyUI_Eclipse_Nova.git
-https://github.com/r-vage/ComfyUI_SmartModelLoader_Nova.git
-https://github.com/r-vage/ComfyUI_SmartLLM_Nova.git
+https://github.com/r-vage/ComfyUI-RvTools.git
 
 # UI & Workflow Tools
 https://github.com/BobRandomNumber/ComfyUI-Crystools-MonitorOnly.git

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import platform
 import re
 import shlex
 import stat
@@ -13,6 +14,19 @@ import tempfile
 from importlib.metadata import PackageNotFoundError, distribution, version
 from pathlib import Path
 from urllib.parse import urlsplit
+
+
+def check_environment(directory, expected=""):
+    """Refuse to bootstrap packages into a missing, moved or mismatched venv."""
+    if sys.prefix == sys.base_prefix or not Path(directory).samefile(sys.prefix):
+        raise ValueError(f"Expected a virtual environment at {directory}, got {sys.prefix}.")
+    current = platform.python_version()
+    if expected and current != expected and not current.startswith(expected + "."):
+        raise ValueError(
+            f"{directory} uses Python {current}, but config requests {expected}. "
+            "Select the existing version or use a different BASE_PATH. The environment was left intact."
+        )
+    print(f"Verified Python {current} in {directory}.")
 
 
 def verify_packages(requirements):
@@ -48,6 +62,100 @@ def verify_packages(requirements):
         if not matches:
             success = False
     return success
+
+
+ONNX_CPU = "onnxruntime"
+ONNX_GPU = "onnxruntime-gpu"
+ONNX_BUILDS = {ONNX_CPU, ONNX_GPU}
+
+
+def installed_onnx():
+    installed = set()
+    for name in ONNX_BUILDS:
+        try:
+            version(name)
+        except PackageNotFoundError:
+            continue
+        installed.add(name)
+    return installed
+
+
+def onnx_policy(backend, configured, preserved, installed):
+    """CPU and GPU wheels own the same files. Never overwrite a preserved build."""
+    if installed & preserved:
+        return None
+    if len(configured) == 1 and not preserved:
+        return next(iter(configured))
+    if backend == "unknown":
+        if len(installed) == 1:
+            return next(iter(installed))
+        if installed:
+            return None
+    selected = ONNX_GPU if backend == "nvidia" else ONNX_CPU
+    return None if selected in preserved else selected
+
+
+def prepare_onnx(backend, directory, *preserved):
+    directory = Path(directory)
+    pins_file = directory / "managed.txt"
+    pins = pins_file.read_text(encoding="utf-8-sig").splitlines()
+    names = [re.sub(r"[-_.]+", "-", re.split(r"[\s<>=!~;]", pin, 1)[0].lower()) for pin in pins]
+    configured = ONNX_BUILDS.intersection(names)
+    installed = installed_onnx()
+    selected = onnx_policy(backend, configured, ONNX_BUILDS.intersection(preserved), installed)
+    excluded = ONNX_BUILDS - {selected}
+    print("ONNX Runtime selection:", selected or "preserve existing state")
+    (directory / "onnx.txt").write_text(selected or "", encoding="utf-8")
+    # A node-only install must not add another wheel over the installed one.
+    # Only open up the selected build when a runtime-management step runs.
+    blocked = ONNX_BUILDS if installed & excluded else excluded
+    (directory / "onnx-excludes.txt").write_text("".join(f"{n}\n" for n in sorted(blocked)), encoding="utf-8")
+    pins_file.write_text("".join(f"{pin}\n" for name, pin in zip(names, pins) if name not in excluded),
+                         encoding="utf-8")
+    if selected and selected in configured:
+        (directory / "onnx-managed").touch()
+
+
+def reconcile_onnx(directory, *policy_args):
+    """Only steps that install a runtime may switch builds or repair an old dual install."""
+    directory = Path(directory)
+    selected = (directory / "onnx.txt").read_text(encoding="utf-8")
+    if selected not in ONNX_BUILDS:
+        raise ValueError(f"Unknown ONNX Runtime package: {selected}")
+    obsolete = installed_onnx() - {selected}
+    if not obsolete:
+        return
+    (directory / "onnx-excludes.txt").write_text(next(iter(obsolete)) + "\n", encoding="utf-8")
+    # Uninstalling either wheel also removes files belonging to the other.
+    # Resolve first, then force a complete rewrite even for the same version.
+    install = ["uv", "pip", "install", "--python", sys.executable, *policy_args,
+               "--reinstall-package", selected, selected]
+    subprocess.run([*install, "--dry-run"], check=True)
+    subprocess.run(["uv", "pip", "uninstall", "--python", sys.executable, *obsolete], check=True)
+    subprocess.run(install, check=True)
+    if installed_onnx() != {selected}:
+        raise ValueError(f"Could not switch ONNX Runtime to {selected}.")
+
+
+def check_onnx():
+    installed = installed_onnx()
+    if not installed:
+        print("ONNX Runtime check skipped (not installed).")
+        return True
+    if len(installed) > 1:
+        print("Both ONNX Runtime distributions are installed and share files. Check preservation and run step 11.")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c",
+             "import onnxruntime; print(onnxruntime.get_available_providers())"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, timeout=60, check=True,
+        )
+    except subprocess.SubprocessError as error:
+        print(f"ONNX Runtime import failed: {error}")
+        return False
+    print(f"ONNX Runtime providers: {result.stdout.strip()}")
+    required = "CUDAExecutionProvider" if ONNX_GPU in installed else "CPUExecutionProvider"
+    return len(installed) == 1 and required in result.stdout
 
 
 def write_media_repairs(audit_file, constraints_file, output_file, *preserved):
@@ -494,24 +602,43 @@ def check_shared_path(local, shared):
             raise ValueError(f"Shared path {shared} overlaps checkout folder {local}")
 
 
-def launcher_arguments(platform, arguments="", *literal_words):
+def launcher_arguments(platform, backend, arguments="", *literal_words):
     lexer = shlex.shlex(arguments, posix=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
     if platform == "windows":
         lexer.escape = ""  # Backslashes in Windows paths are literal.
-        print(json.dumps(list(lexer), ensure_ascii=True))
+    words = list(lexer)
+    if backend == "cpu" and not literal_words:
+        conflicts = {"--gpu-only", "--highvram", "--lowvram", "--novram"}.intersection(words)
+        if conflicts:
+            raise ValueError("CPU mode conflicts with launcher arguments: " + ", ".join(sorted(conflicts)))
+        if "--cpu" not in words:
+            words.insert(0, "--cpu")
+    if platform == "windows":
+        print(json.dumps(words, ensure_ascii=True))
     elif platform == "fish":
         # In Fish single quotes, both backslashes and single quotes need escaping.
         print(" ".join("'" + word.replace("\\", "\\\\").replace("'", "\\'") + "'"
-                       for word in (*literal_words, *lexer)))
+                       for word in (*literal_words, *words)))
     else:
-        print(shlex.join(lexer))
+        print(shlex.join(words))
 
 
 def main(command, *args):
+    if command == "check-env":
+        check_environment(*args)
+        return 0
     if command == "verify":
         return 0 if verify_packages(args) else 1
+    if command == "prepare-onnx":
+        prepare_onnx(*args)
+        return 0
+    if command == "reconcile-onnx":
+        reconcile_onnx(*args)
+        return 0
+    if command == "check-onnx":
+        return 0 if check_onnx() else 1
     if command == "media-repairs":
         write_media_repairs(*args)
         return 0

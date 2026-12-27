@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.2] - 2026-12-27
+
+### Fixed
+
+- Both installers verify the interpreter in an existing `comfy_env`. Step 1 stops on a version mismatch and bootstraps missing pip inside the environment. Package changes and frontend pins target that interpreter even when `UV_PYTHON` points elsewhere.
+- Steps 4, 10 and 11 select one ONNX Runtime build for the backend. When switching builds, they check dependency resolution before removing the old distribution and reinstall the selected build to restore shared files. Step 13 checks the import and execution providers.
+- The default NumPy and ONNX Runtime requirements now account for Python 3.10 and 3.14.
+- Step 12 and the manual launch instructions include `--cpu` for CPU launches. PowerShell updates the exact function selected, saves a backup before replacing an existing profile and stops if the profile cannot be parsed safely.
+- Linux step 7 recognizes legacy disabled custom nodes inside a shared directory. The Linux installer also reports the user's login shell correctly.
+- The separate G810 keyboard helper includes the missing C++ integer declarations at build time, checks udev profile rules and leaves shutdown settings alone.
+
+### Changed
+
+- The defaults select ComfyUI `0.48.0` and frontend `1.61.13`. The custom-node list now includes ComfyUI-RvTools in place of the three Nova repositories. Existing node folders remain untouched.
+- Updated the GitHub project links to `r-vage/ComfyUI-Install-Script`.
+
 ## [0.15.1] - 2026-12-12
 
 ### Fixed

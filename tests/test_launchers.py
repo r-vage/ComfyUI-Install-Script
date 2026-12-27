@@ -62,6 +62,9 @@ class LauncherTests(unittest.TestCase):
                         "$env:PATH = (Join-Path $env:VIRTUAL_ENV bin) + [IO.Path]::PathSeparator + $env:PATH\n"
                     )
                 profile = profile_dir / "profile.ps1"
+                unrelated = "$MySetting = 123\nfunction KeepMe {\n    'important'\n}\n"
+                original = "function comfy1 { 'old' }\n" + unrelated
+                profile.write_text(original, encoding="utf-8")
                 startup += (
                     "$PROFILE = Join-Path $PSScriptRoot 'profiles/current.ps1'\n"
                     "$PROFILE | Add-Member NoteProperty CurrentUserAllHosts (Join-Path $PSScriptRoot 'profiles/profile.ps1')\n"
@@ -101,14 +104,21 @@ class LauncherTests(unittest.TestCase):
             }.items():
                 settings = re.sub(rf"^{key}=.*$", lambda _: f"{key}={value}", settings, flags=re.M)
             config = scripts / "config"
-            expected_args = ["--label", "artist's work", "$literal", "--runtime", "extra value"]
-            expected_pin = ["pip", "install", "-q", "--no-deps", "comfyui-frontend-package==1.59.6"]
+            expected_args = ["--cpu", "--label", "artist's work", "$literal", "--runtime", "extra value"]
+            pin_python = base_value + r"\comfy_env\Scripts\python.exe" if windows else str(python)
+            expected_pin = ["pip", "install", "-q", "--no-deps", "--python", pin_python,
+                            "comfyui-frontend-package==1.59.6"]
 
-            def generate(options):
+            def generate(options, success=True):
                 config.write_text(options, encoding="utf-8")
                 result = subprocess.run(install, cwd=root, env=env, input="s\n12\ny\n",
                                         capture_output=True, text=True, errors="replace", timeout=30)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+                if success:
+                    summary = result.stdout.split("Available start methods for the configured checkout:")[-1]
+                    [manual] = [line for line in summary.splitlines() if "python main.py " in line]
+                    self.assertEqual(manual.count("--cpu"), int("PYTORCH_WHEEL_VARIANT=cpu" in options))
+                    self.assertIn("'$literal'", manual)
 
             def invoke(command, pin_exit=0):
                 calls.write_text("")
@@ -123,7 +133,11 @@ class LauncherTests(unittest.TestCase):
             self.assertIn(expected_pin[-1], profile.read_text(encoding="utf-8-sig"))
             self.assertEqual(invoke(launch), [expected_pin, expected_args])
             self.assertEqual(invoke(launch, pin_exit=23), [expected_pin])
-            if not windows:
+            if windows:
+                self.assertIn(unrelated, profile.read_text(encoding="utf-8-sig"))
+                [backup] = profile_dir.glob("profile.ps1.comfy-*.bak")
+                self.assertEqual(backup.read_text(encoding="utf-8"), original)
+            else:
                 self.assertIn("alias comfy1='source ", profile.read_text())
                 self.assertIn("alias comfy='echo older checkout'", profile.read_text())
                 self.assertIn(expected_pin[-1], fish_profile.read_text())
@@ -140,13 +154,25 @@ class LauncherTests(unittest.TestCase):
             # Missing key in an older config has the same behavior as true.
             generate(settings.replace("CREATE_LAUNCHER_FILES=true\n", ""))
             self.assertTrue(all(file.is_file() for file in standalone))
-            file_pin = expected_pin if windows else [*expected_pin[:-1], "--python", str(python), expected_pin[-1]]
-            self.assertEqual(invoke(launch_file), [file_pin, expected_args])
-            self.assertEqual(invoke(launch_file, pin_exit=23), [file_pin])
+            self.assertEqual(invoke(launch_file), [expected_pin, expected_args])
+            self.assertEqual(invoke(launch_file, pin_exit=23), [expected_pin])
             saved = [file.read_bytes() for file in standalone]
             generate(off.replace("PIN_FRONTEND_VERSION_IN_ALIAS=true", "PIN_FRONTEND_VERSION_IN_ALIAS=false"))
             self.assertEqual([file.read_bytes() for file in standalone], saved)
             self.assertEqual(invoke(launch), [expected_args])
+            generate(off.replace("COMFYUI_LAUNCH_ARGS=", "COMFYUI_LAUNCH_ARGS=--cpu "))
+            self.assertEqual(invoke(launch), [expected_pin, expected_args])
+            before = profile.read_bytes()
+            generate(off.replace("COMFYUI_LAUNCH_ARGS=", "COMFYUI_LAUNCH_ARGS=--highvram "), False)
+            self.assertEqual(profile.read_bytes(), before)
+            generate(off.replace("PYTORCH_WHEEL_VARIANT=cpu", "PYTORCH_WHEEL_VARIANT=cu130"))
+            self.assertEqual(invoke(launch), [expected_pin, expected_args[1:]])
+            if windows:
+                self.assertIn(unrelated, profile.read_text(encoding="utf-8-sig"))
+                for unsafe in (b"function comfy1 {\n", b"function comfy1 {}\nfunction Comfy1 {}\n"):
+                    profile.write_bytes(unsafe)
+                    generate(off, False)
+                    self.assertEqual(profile.read_bytes(), unsafe)
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("bash"), "Linux Bash required")
     def test_bash(self):

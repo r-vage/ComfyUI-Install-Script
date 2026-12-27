@@ -335,7 +335,7 @@ function Remove-FlashAttention {
     if ($packageNames.ContainsKey("flash-attn")) { Write-Host "Using the Flash Attention policy from config."; return }
     if (Test-DistributionInstalled "flash-attn") {
         Write-Step "Removing incompatible Flash Attention installation..."
-        uv pip uninstall flash-attn 2>$null | Out-Null
+        Uninstall-Packages flash-attn
     }
 }
 
@@ -413,7 +413,7 @@ function Install-SageAttentionFallback {
     }
     else {
         Write-Warn "SageAttention fallback installation failed; SageAttention is unavailable."
-        uv pip uninstall sageattention | Out-Null
+        Uninstall-Packages sageattention
     }
 }
 
@@ -457,7 +457,7 @@ function Install-SageAttention {
         }
         else {
             Write-Warn "Removing incompatible SageAttention installation."
-            uv pip uninstall sageattention | Out-Null
+            Uninstall-Packages sageattention
         }
     }
 
@@ -1067,18 +1067,25 @@ function Invoke-LoggedInstallerSupport {
     try {
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         $env:PYTHONIOENCODING = "utf-8"
-        Invoke-LoggedCommand "$VENV_PATH\Scripts\python.exe" $Support @args
+        Invoke-LoggedCommand $venvPython -I -X utf8 $Support @args
     } finally {
         $env:PYTHONIOENCODING = $previousPythonEncoding
         [Console]::OutputEncoding = $previousEncoding
     }
 }
 
-function Install-Packages { Invoke-LoggedCommand uv pip install @uvPolicyArgs @args }
+function Install-Packages { Invoke-LoggedCommand uv pip install --python $venvPython @uvPolicyArgs @args }
+function Uninstall-Packages { Invoke-LoggedCommand uv pip uninstall --python $venvPython @args }
+
+function Sync-OnnxRuntime {
+    Invoke-LoggedInstallerSupport reconcile-onnx $RunTemp @uvPolicyArgs
+    if ($LASTEXITCODE -ne 0) { throw "Could not switch ONNX Runtime to $onnxRuntime" }
+}
 
 function Install-ConfiguredPins {
     param([string[]]$UpgradeArgs = @())
     if (-not $managedPins.Count) { return }
+    if (Test-Path -LiteralPath (Join-Path $RunTemp "onnx-managed")) { Sync-OnnxRuntime }
     Install-Packages @UpgradeArgs @managedPins
     if ($LASTEXITCODE -ne 0) { throw "Could not install the package requirements from $SettingsFile" }
     & "$VENV_PATH\Scripts\python.exe" $Support verify @managedPins
@@ -1350,8 +1357,23 @@ if ($env:COMFY_INSTALLER_TEST_MODE -eq "1") {
 # ============================================
 $COMFYUI_DIR = Join-Path $COMFYUI_PARENT_DIR $COMFYUI_DIR_NAME
 $ACTIVATE_SCRIPT = Join-Path $VENV_PATH "Scripts\Activate.ps1"
+$venvDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($VENV_PATH)
+$venvPython = Join-Path $venvDirectory "Scripts\python.exe"
 
-if ((Test-Path -LiteralPath $VENV_PATH) -and (Test-Path -LiteralPath $ACTIVATE_SCRIPT) -and (-not $Steps[1])) {
+function Assert-ComfyEnvironment {
+    $expected = @()
+    if ($Steps[1]) { $expected += $PYTHON_VERSION }
+    if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $ACTIVATE_SCRIPT -PathType Leaf)) {
+        throw "Incomplete virtual environment at $VENV_PATH. Check BASE_PATH or choose a new location."
+    }
+    Invoke-LoggedInstallerSupport check-env $venvDirectory @expected
+    if ($LASTEXITCODE -ne 0) { throw "Cannot use the virtual environment at $VENV_PATH." }
+}
+
+if ($Steps[1]) { $CurrentStep = "step 1" }
+if (-not $Steps[1] -or (Test-Path -LiteralPath $VENV_PATH)) { Assert-ComfyEnvironment }
+if (-not $Steps[1]) {
     Write-Host "Found existing virtual environment at $VENV_PATH"
     Write-Step "Activating virtual environment..."
     & $ACTIVATE_SCRIPT
@@ -1472,8 +1494,9 @@ if ($Steps[1]) {
     # Create venv if it doesn't exist
     if (-not (Test-Path -LiteralPath $VENV_PATH)) {
         Write-Step "Creating virtual environment at $VENV_PATH..."
-        & $pythonCmd -m venv $VENV_PATH
+        & $pythonCmd -I -m venv $venvDirectory
         if ($LASTEXITCODE -ne 0) { throw "Failed to create the virtual environment at $VENV_PATH." }
+        Assert-ComfyEnvironment
         Write-Success "Virtual environment created"
     }
     else {
@@ -1487,7 +1510,12 @@ if ($Steps[1]) {
 
     # Install uv (ultra-fast pip replacement)
     Write-Step "Installing uv package manager..."
-    Invoke-LoggedCommand pip install --upgrade uv
+    Invoke-LoggedCommand $venvPython -I -m pip --version
+    if ($LASTEXITCODE -ne 0) {
+        Invoke-LoggedCommand $venvPython -I -m ensurepip --upgrade
+        if ($LASTEXITCODE -ne 0) { throw "Could not bootstrap pip in $VENV_PATH." }
+    }
+    Invoke-LoggedCommand $venvPython -I -m pip install --upgrade uv
     if ($LASTEXITCODE -ne 0) { throw "Failed to install uv" }
     Write-Success "uv installed successfully"
 
@@ -1522,7 +1550,7 @@ function Get-InstalledDistributionVersion {
 }
 
 $metadataRequired = @((2, 3, 4, 5, 6, 8, 9, 10, 11, 13) | Where-Object { $Steps[$_] }).Count -gt 0
-if ($metadataRequired) {
+if ($metadataRequired -or ($Steps[12] -and -not $Manage.Torch)) {
     $script:PYTHON_WHEEL_TAG = (python -c "import sys; print(f'cp{sys.version_info.major}{sys.version_info.minor}')").Trim()
     if ($LASTEXITCODE -ne 0) { throw "Could not inspect the active Python wheel tag." }
     if (-not $Manage.Torch) {
@@ -1572,6 +1600,21 @@ if ($metadataRequired) {
     "torchvision==$TORCHVISION_FULL_VERSION"
     "torchaudio==$TORCHAUDIO_FULL_VERSION"
 ))
+
+if ($metadataRequired) {
+    $pinsFile = Join-Path $RunTemp "managed.txt"
+    [IO.File]::WriteAllLines($pinsFile, [string[]]$managedPins)
+    Invoke-LoggedInstallerSupport prepare-onnx $HARDWARE_BACKEND $RunTemp @packageExcludes
+    if ($LASTEXITCODE -ne 0) { throw "Could not select the ONNX Runtime build" }
+    $onnxRuntime = [IO.File]::ReadAllText((Join-Path $RunTemp "onnx.txt"))
+    $managedPins = @([IO.File]::ReadAllLines($pinsFile))
+    $onnxExcludes = Join-Path $RunTemp "onnx-excludes.txt"
+    $uvPolicyArgs += @("--excludes", $onnxExcludes)
+    $mcpPolicyArgs += @("--excludes", $onnxExcludes)
+    foreach ($name in "onnxruntime", "onnxruntime-gpu") {
+        if ($name -ne $onnxRuntime) { $packageNames.Remove($name) }
+    }
+}
 
 # [2/13] Install PyTorch
 # ============================================================================
@@ -1632,11 +1675,13 @@ if ($Steps[4]) {
     Write-Step "Installing face recognition and runtime libraries..."
     Write-Host "   Using package constraints from $SettingsFile"
 
+    if ($onnxRuntime) {
+        Sync-OnnxRuntime
+        Invoke-SafeCommand "Installing $onnxRuntime" { Install-Packages $onnxRuntime } -Optional
+    }
     $packages = @(
         "facexlib",
         "insightface",
-        "onnxruntime",
-        "onnxruntime-gpu",
         "comfy-cli",
         "bitsandbytes>=0.46.1",
         "hf-xet",
@@ -1877,7 +1922,7 @@ if ($Steps[9]) {
         Write-Host ""
         Write-Warn "Removing CUDA-only attention accelerators for $HARDWARE_BACKEND"
         Remove-FlashAttention
-        if (-not $packageNames.ContainsKey("sageattention")) { uv pip uninstall sageattention 2>$null | Out-Null }
+        if (-not $packageNames.ContainsKey("sageattention")) { Uninstall-Packages sageattention }
     }
 
 }
@@ -1920,6 +1965,14 @@ if ($Steps[11]) {
 # ============================================================================
 # [12/13] Create Launcher Scripts and PowerShell Aliases
 # ============================================================================
+function Quote-LauncherValue([string]$Value) { return "'" + $Value.Replace("'", "''") + "'" }
+
+function Get-LauncherArguments {
+    $argumentJson = & $venvPython -I -X utf8 $Support launcher-args windows $HARDWARE_BACKEND $COMFYUI_LAUNCH_ARGS
+    if ($LASTEXITCODE -ne 0) { throw "Invalid launcher arguments in config" }
+    foreach ($argument in (ConvertFrom-Json -InputObject $argumentJson)) { Quote-LauncherValue $argument }
+}
+
 if ($Steps[12]) {
     $CurrentStep = "step 12"
 
@@ -1927,14 +1980,10 @@ if ($Steps[12]) {
 
     $COMFYUI_DIR = Join-Path $COMFYUI_PARENT_DIR $COMFYUI_DIR_NAME
 
-    function Quote-LauncherValue([string]$Value) { return "'" + $Value.Replace("'", "''") + "'" }
-
     $pythonLiteral = Quote-LauncherValue "$VENV_PATH\Scripts\python.exe"
     $activateLiteral = Quote-LauncherValue "$VENV_PATH\Scripts\Activate.ps1"
     $checkoutLiteral = Quote-LauncherValue $COMFYUI_DIR
-    $argumentJson = & "$VENV_PATH\Scripts\python.exe" $Support launcher-args windows $COMFYUI_LAUNCH_ARGS
-    if ($LASTEXITCODE -ne 0) { throw "Invalid launcher arguments in config" }
-    $argumentLiterals = @(foreach ($argument in (ConvertFrom-Json -InputObject $argumentJson)) { Quote-LauncherValue $argument })
+    $argumentLiterals = @(Get-LauncherArguments)
 
     $launchCommand = "& $pythonLiteral main.py @configuredArgs @args"
     $commands = @(
@@ -1942,7 +1991,7 @@ if ($Steps[12]) {
         "Set-Location -LiteralPath $checkoutLiteral -ErrorAction Stop"
         '$configuredArgs = @(' + ($argumentLiterals -join ', ') + ')'
         if ($Manage.Frontend -and $INSTALL_COMFYUI_FRONTEND -and $PIN_FRONTEND_VERSION_IN_ALIAS) {
-            "& $pythonLiteral -m uv pip install -q --no-deps comfyui-frontend-package==$COMFYUI_FRONTEND_VERSION"
+            "& $pythonLiteral -m uv pip install -q --no-deps --python $pythonLiteral comfyui-frontend-package==$COMFYUI_FRONTEND_VERSION"
             "if (`$LASTEXITCODE -eq 0) { $launchCommand }"
         }
         else { $launchCommand }
@@ -1990,69 +2039,58 @@ call "$VENV_PATH\Scripts\activate.bat"
     if (-not (Test-Path -LiteralPath $profileDir)) {
         New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
     }
-    if (-not (Test-Path -LiteralPath $profilePath)) {
-        New-Item -ItemType File -Path $profilePath -Force | Out-Null
-        Write-Success "Created PowerShell profile: $profilePath"
+    $profilePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($profilePath)
+    $hasProfile = [IO.File]::Exists($profilePath)
+    $original = if ($hasProfile) {
+        [IO.File]::ReadAllText($profilePath, [Text.UTF8Encoding]::new($false, $true))
+    } else { "" }
+
+    function Get-ProfileFunctions([string]$Content) {
+        $tokens = $null
+        $errors = $null
+        $tree = [Management.Automation.Language.Parser]::ParseInput($Content, [ref]$tokens, [ref]$errors)
+        if ($errors.Count) { throw "Cannot safely edit $profilePath. $($errors[0].Message)" }
+        $tree.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] }
     }
 
-    $profileContent = Get-Content -LiteralPath $profilePath -Raw -ErrorAction SilentlyContinue
-    if (-not $profileContent) { $profileContent = "" }
-
-    # Show existing ComfyUI functions for context
-    $existingFunctions = ($profileContent | Select-String -Pattern "^function (comfy|envact)" -AllMatches).Matches.Value
-    if ($existingFunctions) {
-        Write-Host "  Existing ComfyUI functions in profile:" -ForegroundColor DarkGray
-        foreach ($fn in $existingFunctions) {
-            Write-Host "    $fn" -ForegroundColor DarkGray
+    $functions = @(Get-ProfileFunctions $original)
+    $target = @($functions | Where-Object { $_.Name -eq $COMFYUI_ALIAS })
+    if ($target.Count -gt 1) { throw "Multiple definitions of '$COMFYUI_ALIAS' in $profilePath. Profile left intact." }
+    $newline = if ($original.Contains("`r`n")) { "`r`n" } elseif ($original.Contains("`n")) { "`n" } else { [Environment]::NewLine }
+    $comment = "# ComfyUI: $COMFYUI_ALIAS -> $COMFYUI_DIR"
+    $body = ($commands | ForEach-Object { "    $_" }) -join $newline
+    $definition = "function $COMFYUI_ALIAS {$newline$body$newline}"
+    if ($target.Count) {
+        # The parser knows where one-line functions, nested blocks and strings end.
+        $extent = $target[0].Extent
+        $prefix = $original.Substring(0, $extent.StartOffset)
+        $marker = [regex]::Match($prefix, "(?im)^# ComfyUI: $([regex]::Escape($COMFYUI_ALIAS)) -> [^\r\n]*\r?\n\z")
+        if ($marker.Success) { $prefix = $prefix.Substring(0, $marker.Index) + $comment + $newline }
+        $profileContent = $prefix + $definition + $original.Substring($extent.EndOffset)
+    } else {
+        $profileContent = $original + $newline + $comment + $newline + $definition + $newline
+    }
+    if ($functions.Name -notcontains "envact" -and $COMFYUI_ALIAS -ne "envact") {
+        $profileContent += "${newline}# ComfyUI: envact -> $VENV_PATH${newline}function envact {${newline}    & $activateLiteral${newline}}${newline}"
+    }
+    if ($profileContent -cne $original) {
+        Get-ProfileFunctions $profileContent | Out-Null
+        $temporary = "$profilePath.$([guid]::NewGuid().ToString('N')).tmp"
+        try {
+            # Include a UTF-8 BOM so Windows PowerShell 5.1 reads non-ASCII paths correctly.
+            [IO.File]::WriteAllText($temporary, $profileContent, [Text.UTF8Encoding]::new($true))
+            if ($hasProfile) {
+                if ([IO.File]::ReadAllText($profilePath) -cne $original) { throw "$profilePath changed during setup." }
+                $backup = "$profilePath.comfy-$([guid]::NewGuid().ToString('N')).bak"
+                [IO.File]::Replace($temporary, $profilePath, $backup)
+                Write-Host "  Previous profile saved to $backup"
+            } else {
+                [IO.File]::Move($temporary, $profilePath)
+            }
+        } finally {
+            if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
         }
-        Write-Host ""
-    }
-
-    $added = $false
-
-    $functionBody = ($commands | ForEach-Object { "    $_" }) -join [Environment]::NewLine
-    $funcBlock = @"
-
-# ComfyUI: $COMFYUI_ALIAS -> $COMFYUI_DIR
-function $COMFYUI_ALIAS {
-$functionBody
-}
-"@
-
-    # The suggested default remains collision-free. If an existing name is
-    # explicitly selected, retarget that function to this installation.
-    $escapedAlias = [regex]::Escape($COMFYUI_ALIAS)
-    $functionPattern = "(?ms)^(?:# ComfyUI: $escapedAlias ->[^\r\n]*\r?\n)?function\s+$escapedAlias\s*\{.*?^\}"
-    if ([regex]::IsMatch($profileContent, $functionPattern)) {
-        $replacementBlock = $funcBlock.TrimStart([char[]]"`r`n")
-        $profileContent = [regex]::Replace($profileContent, $functionPattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($match) $replacementBlock })
-        Set-Content $profilePath $profileContent -Encoding UTF8 -NoNewline
-        Write-Success "Updated function '$COMFYUI_ALIAS' in profile"
-        $added = $true
-    } else {
-        Add-Content $profilePath $funcBlock -Encoding UTF8
-        Write-Success "Added function '$COMFYUI_ALIAS' to profile"
-        $added = $true
-    }
-
-    # Add envact function if it doesn't already exist (shared across installs)
-    if ($profileContent -match "function envact\b") {
-        Write-Success "Function 'envact' already exists in profile - skipping"
-    } else {
-        $envactBlock = @"
-
-# ComfyUI: envact -> $VENV_PATH
-function envact {
-    & $activateLiteral
-}
-"@
-        Add-Content $profilePath $envactBlock -Encoding UTF8
-        Write-Success "Added function 'envact' to profile"
-        $added = $true
-    }
-
-    if (-not $added) {
-        Write-Host "  No changes needed in profile"
+        Write-Success "Configured '$COMFYUI_ALIAS' in $profilePath"
     }
 
     Write-Host ""
@@ -2083,7 +2121,7 @@ if ($Steps[13]) {
     function Get-DependencyAudit {
         $command = Get-Command uv -CommandType Application -ErrorAction Stop | Select-Object -First 1
         $ErrorActionPreference = "Continue"
-        $lines = @(& $command.Source pip check --python "$VENV_PATH\Scripts\python.exe" 2>&1)
+        $lines = @(& $command.Source pip check --python $venvPython 2>&1)
         $status = $LASTEXITCODE
         if ($status -notin @(0, 1)) { throw ("uv pip check failed ($status): " + ($lines -join [Environment]::NewLine)) }
         return @{ Lines = $lines; Status = $status }
@@ -2207,6 +2245,8 @@ if ($Steps[13]) {
         if (Test-PythonImport "import nunchaku") { Write-Success "Nunchaku import" }
         else { Write-Warn "Nunchaku is installed but failed its import probe." }
     }
+    Invoke-LoggedInstallerSupport check-onnx
+    if ($LASTEXITCODE -ne 0) { Write-Warn "ONNX Runtime import or provider verification failed." }
     if (Test-DistributionInstalled "sageattention") {
         if ((Test-ModernSageAttention) -and (Test-SageAttention)) { Write-Success "SageAttention verification" }
         elseif (Test-SageAttentionFallback) {
@@ -2304,7 +2344,14 @@ if ($profilePaths -and (Select-String -LiteralPath $profilePaths -Pattern "^func
 }
 Write-Host "  Manual activation:" -ForegroundColor White
 if ((Test-Path -LiteralPath (Join-Path $VENV_PATH "Scripts\python.exe")) -and (Test-Path -LiteralPath (Join-Path $COMFYUI_DIR "main.py"))) {
-    Write-Host "    & `"$VENV_PATH\Scripts\Activate.ps1`"; cd `"$COMFYUI_DIR`"; python main.py $COMFYUI_LAUNCH_ARGS"
+    try {
+        if (-not $Steps[12]) { $argumentLiterals = @(Get-LauncherArguments) }
+        $activate = Quote-LauncherValue "$VENV_PATH\Scripts\Activate.ps1"
+        $checkout = Quote-LauncherValue $COMFYUI_DIR
+        Write-Host "    & $activate; Set-Location -LiteralPath $checkout -ErrorAction Stop; python main.py $($argumentLiterals -join ' ')"
+    } catch {
+        Write-Warn "Check COMFYUI_LAUNCH_ARGS before launching ComfyUI."
+    }
 } else {
     Write-Host "  No verified launcher for the configured checkout was found in this run."
 }

@@ -2,7 +2,9 @@
 
 The **Linux** and **Windows** installers set up a Python environment, ComfyUI, and custom nodes. Both use the same editable settings and node list, record each run, and offer a dependency and import audit in step 13.
 
-**Version 0.15.1** installs PyAV 18.1.1, aiortc 1.16.0 and aioice 0.15.1 on Python 3.11 and newer. Both installers use the media versions you select in `config` for installations and step 13 repairs.
+**Version 0.15.2** checks the existing Python environment, selects one ONNX Runtime build, and configures CPU launchers automatically. Windows backs up the PowerShell profile before updating it. Linux recognizes disabled nodes in shared folders.
+
+The supplied defaults use Python `3.12.10`, PyTorch `2.10.0` with `cu130`, ComfyUI `0.48.0`, and frontend `1.61.13`. The node list now includes ComfyUI-RvTools.
 
 ## 🌟 Features
 
@@ -43,14 +45,16 @@ The **Linux** and **Windows** installers set up a Python environment, ComfyUI, a
 
 ## 🚀 Quick Start
 
-Clone the repository so the settings files and `installer_support.py` sit beside the installer. Set `BASE_PATH` for your operating system in `config`. For step 6, review the optional AI client choices in `mcp-config`. For step 7, choose the repositories in `custom-nodes.txt`. [Installer settings](config) · [MCP settings](mcp-config) · [Custom-node list](custom-nodes.txt)
+Clone the repository or extract the entire download ZIP so the settings files and `installer_support.py` sit beside the installer. If you have the ZIP, open a terminal in the extracted folder and skip the `git clone` and `cd` commands below.
+
+Set `BASE_PATH` for your operating system in `config`. For step 6, review the optional AI client choices in `mcp-config`. For step 7, choose the repositories in `custom-nodes.txt`. [Installer settings](config) · [MCP settings](mcp-config) · [Custom-node list](custom-nodes.txt)
 
 ### Linux
 
 ```bash
 # Clone the repository
-git clone https://github.com/r-vage/ComfyUI-Installation-Script-for-Linux.git
-cd ComfyUI-Installation-Script-for-Linux
+git clone https://github.com/r-vage/ComfyUI-Install-Script.git
+cd ComfyUI-Install-Script
 
 # Make executable
 chmod +x install_comfy_env.sh
@@ -63,8 +67,8 @@ chmod +x install_comfy_env.sh
 
 ```powershell
 # Clone the repository
-git clone https://github.com/r-vage/ComfyUI-Installation-Script-for-Linux.git
-cd ComfyUI-Installation-Script-for-Linux
+git clone https://github.com/r-vage/ComfyUI-Install-Script.git
+cd ComfyUI-Install-Script
 
 # Allow script execution (if not already enabled)
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
@@ -115,6 +119,8 @@ Each sharing switch is independent. Step 5 creates the target directory and link
 
 Configure `PYTHON_VERSION`, `PYTORCH_VERSION` and `PYTORCH_WHEEL_VARIANT` in `config`. TorchVision, TorchAudio and the wheel source follow the selected PyTorch version and backend. `MANAGE_PYTHON=false` skips environment creation. `MANAGE_PYTORCH=false` preserves the installed stack. The configured Python range is 3.10 through 3.14. Optional acceleration libraries also need a compatible wheel for that Python version.
 
+Step 1 compares the Python version inside an existing `comfy_env` with `PYTHON_VERSION` before changing packages. If they differ, set the version to match the environment or choose a separate `BASE_PATH` for the new Python. The installer leaves the existing environment intact. If pip is missing, step 1 uses that environment's `ensurepip`. Package installs, removals and launch-time pins explicitly target `comfy_env`, even if `UV_PYTHON` is set in the parent shell.
+
 The installers accept these version and channel combinations for PyTorch 2.9.1 and later.
 
 | PyTorch | TorchVision | TorchAudio | Linux variants | Windows variants |
@@ -143,7 +149,7 @@ For NVIDIA set `PYTORCH_WHEEL_VARIANT=cu130`. Linux AMD can use `PYTORCH_WHEEL_V
 
 The Windows installer validates Windows 11 and Python 3.12, installs the [official AMD ROCm 7.2.1 SDK and PyTorch wheels](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/windows/install-pytorch.html), disables NVIDIA-only Nunchaku and attention packages, and verifies a real HIP tensor operation. Install [AMD driver 26.2.2](https://www.amd.com/en/resources/support-articles/release-notes/RN-AMDGPU-WINDOWS-PYTORCH-7-2-1.html) first and confirm the GPU or APU appears in AMD's [Radeon](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/compatibility/compatibilityrad/windows/windows_compatibility.html) or [Ryzen](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/compatibility/compatibilityryz/windows/windows_compatibility.html) support matrix.
 
-For a CPU installation set `PYTORCH_WHEEL_VARIANT=cpu`.
+For a CPU installation set `PYTORCH_WHEEL_VARIANT=cpu`. Step 12 adds `--cpu` to the launch commands without changing the saved arguments. Remove conflicting flags such as `--gpu-only`, `--highvram`, `--lowvram` and `--novram` from `COMFYUI_LAUNCH_ARGS`. Rerun step 12 after changing backends. For a manual CPU launch, use `python main.py --cpu`.
 
 ### Package versions
 
@@ -154,12 +160,27 @@ Edit `[packages]` in `config` to change a library version for either installer. 
 av==18.1.1 ; python_version >= '3.11'
 aiortc==1.16.0 ; python_version >= '3.11'
 aioice==0.15.1 ; python_version >= '3.11'
-numpy==2.3.0
-transformers==5.3.0
+numpy==2.2.6 ; python_version < '3.11'
+numpy==2.3.0 ; python_version >= '3.11' and python_version < '3.14'
+numpy==2.3.5 ; python_version >= '3.14'
+transformers==5.13.1
 pillow>=11,<12
 ```
 
 Core, custom-node and performance installs use the same constraints. Steps 10 and 11 also install missing listed packages, including on a fresh install. Step 10 looks for upgrades within the configured bounds. Step 11 enforces the list and the managed PyTorch stack. If the pins cannot be installed or verified, the step fails and logs the reason. Incompatible optional node requirements in step 8 produce a warning naming the node. The PyTorch stack, Nunchaku and the frontend use their dedicated settings.
+
+### ONNX Runtime
+
+The [ONNX Runtime packages](https://onnxruntime.ai/docs/get-started/with-python.html#install-onnx-runtime) share the same Python module. When both appear in `[packages]`, the installers treat them as alternatives. A single configured build overrides automatic selection.
+
+| Backend | Selected distribution | Python 3.10–3.13 | Python 3.14 |
+|---|---|---|---|
+| NVIDIA | `onnxruntime-gpu` | `>=1.15.1,<1.22.0` | `1.24.4` |
+| CPU or ROCm | `onnxruntime` | `>=1.15.1,<1.22.0` | `1.24.4` |
+
+If a previous installation contains both builds, close ComfyUI and run **11,13**. Step 11 checks that the selected build can resolve, removes the other distribution and reinstalls the selected build to restore the shared files. Steps 4 and 10 also handle this switch. Step 13 reports the available execution providers and warns about duplicate distributions, failed imports or a missing provider. It leaves the installed ONNX Runtime builds in place.
+
+To keep the current runtime untouched, replace the entries for both builds with `onnxruntime=-` and `onnxruntime-gpu=-`. Preserving an installed build protects the files shared with the other build. A custom node that explicitly requires the other distribution may still appear in the dependency report.
 
 ### Easy and Skip
 
@@ -179,7 +200,7 @@ For an alias-only setup, update or add these entries under the existing `[settin
 
 ```ini
 DEFAULT_ALIAS=comfy1
-DEFAULT_FRONTEND_VERSION=1.59.6
+DEFAULT_FRONTEND_VERSION=1.61.13
 INSTALL_COMFYUI_FRONTEND=true
 PIN_FRONTEND_VERSION_IN_ALIAS=true
 CREATE_LAUNCHER_FILES=false
@@ -188,6 +209,8 @@ CREATE_LAUNCHER_FILES=false
 With these settings, step 12 writes `comfy1` to the shell profile and adds `envact` if needed. Launching `comfy1` activates the environment, applies the configured frontend pin when both frontend switches are enabled, then starts ComfyUI. Running `envact` activates the environment on its own.
 
 The default is `CREATE_LAUNCHER_FILES=true`, including when the key is absent. Step 12 then also writes `start_<alias>.sh` on Linux. On Windows it writes `<alias>.ps1` and `<alias>.bat` and creates `envact.bat` if needed. Switching to alias-only mode preserves any previously generated files with their earlier settings.
+
+Windows step 12 locates the selected top-level function with the PowerShell parser. When an existing profile needs changes, the installer saves a backup next to it and prints the path. If the profile has a syntax error or multiple definitions of the selected function, correct the profile before rerunning step 12.
 
 ### Optional features
 
@@ -201,7 +224,7 @@ On Linux, the latest SageAttention source is refreshed from the [official upstre
 
 Both installers bypass uv's cache for SageAttention source builds and disable dependency changes during the build. Git wheel caches identify the source commit, which can stay the same after a PyTorch upgrade; refreshing the source and reinstalling alone can reuse an incompatible native extension. After changing PyTorch, rerun steps `9,13` to rebuild and verify the attention libraries. A real source compilation can take several minutes.
 
-ComfyUI-Manager-disabled nodes are preserved. Step 7 recognizes repositories moved into `custom_nodes/.disabled/<node>` and does not clone a second active copy. Step 8 never installs requirements from that quarantine folder or from legacy top-level `<node>.disabled` directories.
+ComfyUI-Manager-disabled nodes are preserved. Step 7 skips both `custom_nodes/.disabled/<node>` and `custom_nodes/<node>.disabled`, including when the node folder is shared. Step 8 never installs requirements from that quarantine folder or from legacy top-level `<node>.disabled` directories.
 
 ## 📦 What Gets Installed
 
@@ -212,7 +235,7 @@ The installer offers 13 steps. If you saved a selection from v0.14.1, increase e
 1. **Python Environment** - pyenv, Python version, virtual environment
 2. **PyTorch** - compatible PyTorch, TorchVision, and TorchAudio stack for NVIDIA CUDA, Linux or Windows ROCm, or CPU
 3. **Nunchaku** - stable acceleration library only (optional, supported NVIDIA combinations only)
-4. **Face Recognition** - facexlib, insightface, onnxruntime-gpu, facenet_pytorch
+4. **Face Recognition** - facexlib, insightface, the selected ONNX Runtime build, facenet_pytorch
 5. **ComfyUI Core** - ComfyUI base installation and requirements
 6. **Local ComfyUI MCP server** - Install Comfy-Org’s `comfy-mcp` and its CLI in `comfy_env` for use with an MCP-compatible app
 7. **Custom Nodes** - Clone the repositories listed in `custom-nodes.txt`
@@ -221,7 +244,7 @@ The installer offers 13 steps. If you saved a selection from v0.14.1, increase e
 10. **Upgrade/Pin Packages** - Upgrade selected direct packages without broadly upgrading already-compatible transitive runtime dependencies
 11. **Enforce Versions** - Install and verify the managed PyTorch stack, frontend, and configured package list
 12. **Launchers and shell aliases** - Add the chosen launch command and `envact` to the shell profile and optionally create launcher files under `BASE_PATH`
-13. **Compatibility Audit/Repair** - Check shared dependencies, apply curated repairs, and test core imports, conflicting packages, and an installed MCP server
+13. **Compatibility Audit/Repair** - Check shared dependencies, apply curated repairs, and test core imports, ONNX Runtime providers, conflicting packages, and an installed MCP server
 
 ### Optional local MCP server
 
@@ -267,19 +290,17 @@ In ChatGPT, open **Plugins → Add custom MCP server → Connection → Tunnel**
 #### Generate your first image with a saved workflow
 
 1. Start the intended ComfyUI checkout with its launcher. Open a working text-to-image workflow and check its prompt and save destination.
-2. For unattended generation, choose a workflow that can reach its save node without manual input. For example, in a copy of `IGEN_ONE_MS_Nova.json`, use the text prompt branch, set **Smart Folder** to a batch of one and enable **Auto confirm** in **Image Selector**. In **Wildcard Processor → Fixed**, enter your prompt in **Result**. Keep the **Save Images** node’s folder and filename settings.
-3. Use **Export (API)** to save a separate file such as `first-image-api.json`. The frontend resolves Eclipse Nova’s custom routing nodes during export. Its selector can reset on serialization, so check the **Image Selector** node’s `inputs.configuration` in the API copy and set its `auto_confirm` field to `true` for the unattended run. Keep the editable workflow JSON for reopening the canvas.
+2. For unattended generation, choose a workflow that can reach its save node without manual input. If you already have the older Nova nodes and `IGEN_ONE_MS_Nova.json`, work in a copy. Use the text prompt branch, set **Smart Folder** to a batch of one and enable **Auto confirm** in **Image Selector**. In **Wildcard Processor → Fixed**, enter your prompt in **Result**. Keep the **Save Images** node’s folder and filename settings.
+3. Use **Export (API)** to save a separate file such as `first-image-api.json`. Keep the editable workflow JSON for reopening the canvas. For the Nova example, the frontend resolves the custom routing nodes during export. The selector can reset, so check the **Image Selector** node’s `inputs.configuration` in the API copy and set its `auto_confirm` field to `true`.
 4. Close the browser tab and leave ComfyUI running. Give the AI app the absolute path to the API export on the machine running MCP. For example, ask it to “Call `run_workflow` with this file and `wait=false`. Use the returned prompt ID to check `job` until it finishes, then show me the final PNG from the save node.” Look for the returned filename and subfolder in the checkout’s output directory or the configured shared output folder. [ComfyUI MCP workflow tools](https://github.com/Comfy-Org/comfy-mcp#tools)
 
 ### Custom Nodes Included
 
 #### Core Extensions
 - [ComfyUI-Manager](https://github.com/Comfy-Org/ComfyUI-Manager) - Node manager
-- [ComfyUI_Eclipse_Nova](https://github.com/r-vage/ComfyUI_Eclipse_Nova) - Extended toolkit with Smart LM subsystem
-- [ComfyUI_SmartModelLoader_Nova](https://github.com/r-vage/ComfyUI_SmartModelLoader_Nova) - Model loading, conditioning, and sampling workflows
-- [ComfyUI_SmartLLM_Nova](https://github.com/r-vage/ComfyUI_SmartLLM_Nova) - Language and vision models, tagging, and detection
+- [ComfyUI-RvTools](https://github.com/r-vage/ComfyUI-RvTools) - RvTools custom nodes
 
-> `ComfyUI-GGUF` and `ComfyUI-Florence2` are supplied through Eclipse's external-node integration and are not cloned separately.
+If you used the previous Nova repositories, check your saved workflows before disabling those nodes. Step 7 leaves existing directories in place.
 
 #### UI & Workflow Tools
 - [ComfyUI-Crystools-MonitorOnly](https://github.com/BobRandomNumber/ComfyUI-Crystools-MonitorOnly) - System resource monitoring
@@ -375,7 +396,7 @@ After step 12, open a new terminal and enter the launch alias shown in the compl
 comfy1
 ```
 
-The standalone and manual examples below use ComfyUI `0.46.0`.
+The standalone and manual examples below use ComfyUI `0.48.0`.
 
 #### Linux
 
@@ -389,7 +410,7 @@ The standalone and manual examples below use ComfyUI `0.46.0`.
 
 ```bash
 source /mnt/data/AI/comfy_env/bin/activate
-cd /mnt/data/AI/ComfyUI_0.46.0
+cd /mnt/data/AI/ComfyUI_0.48.0
 python main.py --disable-pinned-memory
 ```
 
@@ -411,7 +432,7 @@ D:\AI\comfy1.bat
 
 ```powershell
 & "D:\AI\comfy_env\Scripts\Activate.ps1"
-cd "D:\AI\ComfyUI_0.46.0"
+cd "D:\AI\ComfyUI_0.48.0"
 python main.py --disable-pinned-memory
 ```
 
@@ -429,7 +450,7 @@ source /mnt/data/AI/comfy_env/bin/activate
 
 ## 🔧 Customizing Custom Nodes
 
-Edit [custom-nodes.txt](custom-nodes.txt). Put one HTTPS repository URL per line. Start a line with `#` to add a category heading or to skip a URL during cloning. Blank lines can separate groups. For example, `https://github.com/r-vage/ComfyUI_SmartLLM_Nova` and the same URL ending in `.git` select the same node.
+Edit [custom-nodes.txt](custom-nodes.txt). Put one HTTPS repository URL per line. Start a line with `#` to add a category heading or to skip a URL during cloning. Blank lines can separate groups. For example, `https://github.com/r-vage/ComfyUI-RvTools` and the same URL ending in `.git` select the same node.
 
 Step 7 clones missing repositories and respects Manager-disabled nodes. Removing a URL removes it from future clone runs. Step 8 processes requirements for active nodes on disk, including manually installed nodes.
 
@@ -473,7 +494,7 @@ Here, the import loaded with NumPy 2.3.0 and the installed version still falls o
 
 ### Shell Aliases Not Working
 
-To refresh an existing alias after an upgrade, keep `DEFAULT_ALIAS` set to the name you already use. In `config`, set `DEFAULT_FRONTEND_VERSION` to the version you want (`1.59.6` for this release) and enable `INSTALL_COMFYUI_FRONTEND` and `PIN_FRONTEND_VERSION_IN_ALIAS`.
+To refresh an existing alias after an upgrade, keep `DEFAULT_ALIAS` set to the name you already use. In `config`, set `DEFAULT_FRONTEND_VERSION` to the version you want (`1.61.13` for this release) and enable `INSTALL_COMFYUI_FRONTEND` and `PIN_FRONTEND_VERSION_IN_ALIAS`.
 
 Check that `BASE_PATH` and `DEFAULT_COMFYUI_VERSION` identify the intended checkout. Run the installer, choose **Skip** (`S`), select only **12**, and confirm.
 
@@ -484,7 +505,7 @@ Open a new terminal, or reload the profile in your current shell. To inspect the
 - **Fish** — Run `source ~/.config/fish/config.fish`, then `functions comfy1`.
 - **PowerShell** — Run `. $PROFILE.CurrentUserAllHosts`, then `(Get-Command comfy1 -CommandType Function).Definition`.
 
-With the example settings, the definition shows `comfyui-frontend-package==1.59.6` before `main.py`. Step 12 records the pin in the profile. The next launch of `comfy1` applies it to the shared environment.
+With the example settings, the definition shows `comfyui-frontend-package==1.61.13` before `main.py`. Step 12 records the pin in the profile. The next launch of `comfy1` applies it to the shared environment.
 
 ### Windows: Execution Policy Error
 
@@ -539,7 +560,7 @@ When reporting an issue, please include the following details.
 
 ## 📝 License
 
-This script is provided as-is for the ComfyUI community. Feel free to modify and distribute.
+This project is distributed under the [MIT License](LICENSE).
 
 ## 📜 Changelog
 
@@ -556,7 +577,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the version history and recent changes.
 
 If you encounter issues:
 1. Check the [Troubleshooting](#-troubleshooting) section
-2. Search existing [Issues](https://github.com/r-vage/ComfyUI-Installation-Script-for-Linux/issues)
+2. Search existing [Issues](https://github.com/r-vage/ComfyUI-Install-Script/issues)
 3. Open a new issue with detailed information
 
 ---
