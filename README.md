@@ -2,9 +2,9 @@
 
 The **Linux** and **Windows** installers set up a Python environment, ComfyUI, and custom nodes. Both use the same editable settings and node list, record each run, and offer a dependency and import audit in step 13.
 
-**Version 0.15.2** checks the existing Python environment, selects one ONNX Runtime build, and configures CPU launchers automatically. Windows backs up the PowerShell profile before updating it. Linux recognizes disabled nodes in shared folders.
+**Version 0.15.3** reads the frontend and core package requirements from the ComfyUI version you select. The defaults use ComfyUI `0.50.0`, Python `3.12.10`, PyTorch `2.10.0` with `cu130` and Transformers `5.20.2`
 
-The supplied defaults use Python `3.12.10`, PyTorch `2.10.0` with `cu130`, ComfyUI `0.48.0`, and frontend `1.61.13`. The node list now includes ComfyUI-RvTools.
+**Upgrading from an older config?** Set `DEFAULT_FRONTEND_VERSION=inherit` to match the selected release. To follow the latest stable release automatically, also set `DEFAULT_COMFYUI_VERSION=inherit`. Run **5,11,12,13** to install the checkout, apply the package settings, refresh the launcher and check compatibility. [How inheritance works](#comfyui-release-requirements)
 
 ## 🌟 Features
 
@@ -151,6 +151,36 @@ The Windows installer validates Windows 11 and Python 3.12, installs the [offici
 
 For a CPU installation set `PYTORCH_WHEEL_VARIANT=cpu`. Step 12 adds `--cpu` to the launch commands without changing the saved arguments. Remove conflicting flags such as `--gpu-only`, `--highvram`, `--lowvram` and `--novram` from `COMFYUI_LAUNCH_ARGS`. Rerun step 12 after changing backends. For a manual CPU launch, use `python main.py --cpu`.
 
+### ComfyUI release requirements
+
+The supplied config pins ComfyUI to `0.50.0`. To follow [GitHub's latest stable ComfyUI release](https://github.com/Comfy-Org/ComfyUI/releases/latest) and its frontend, use these settings.
+
+```ini
+[settings]
+DEFAULT_COMFYUI_VERSION=inherit
+DEFAULT_FRONTEND_VERSION=inherit
+```
+
+For steps 5–13, the installer looks up the current stable release once per run. For example, `v0.50.0` selects `ComfyUI_0.50.0`. Easy mode keeps `inherit` when you save. Existing launchers stay on their recorded version until you run step 12 again. When a new release appears, include step 5 to create its checkout before generating launchers or installing nodes.
+
+For offline use, enter an exact ComfyUI version such as `0.50.0`. With `DEFAULT_COMFYUI_VERSION=inherit`, a failed lookup stops steps that need the release. An audit-only run continues with a warning and skips the release comparison. Steps 1–4 alone skip the lookup.
+
+Step 5 checks out the selected version first, then reads and installs its `requirements.txt`. The log shows the source, the resolved frontend and the ComfyUI packages. For example, these two releases use different pins.
+
+| ComfyUI requirements | Frontend | AIMDO | Kitchen | Workflow templates | Embedded docs |
+|---|---|---|---|---|---|
+| [0.48.0](https://github.com/Comfy-Org/ComfyUI/blob/v0.48.0/requirements.txt) | 1.61.13 | 0.6.2 | 0.2.43 | 0.11.130 | 0.5.19 |
+| [0.50.0](https://github.com/Comfy-Org/ComfyUI/blob/v0.50.0/requirements.txt) | 1.62.3 | 0.6.2 | 0.2.45 | 0.11.145 | 0.5.21 |
+
+- Leave `DEFAULT_FRONTEND_VERSION` blank, omit it or use `inherit` to follow the selected release. When you save in Easy mode, steps 10, 11 and 12 keep the selected ComfyUI version and frontend setting together, even if you skipped step 5. The launcher records the exact frontend version and your config keeps `inherit`.
+- Enter a specific frontend version to override the release. Set `INSTALL_COMFYUI_FRONTEND=false` or choose `-` at the frontend prompt to leave the package untouched. Set `PIN_FRONTEND_VERSION_IN_ALIAS=false` to skip only the launch-time pin.
+- Steps 10 and 11 enforce the release's ComfyUI packages and exact library pins alongside `[packages]`. A wildcard such as `other-lib==2.*` limits the versions allowed if another package needs that library. The release's version bounds also constrain later MCP, custom-node, performance and repair installs. Conflicting explicit pins can block resolution. A preservation entry such as `comfy-aimdo=-` keeps that package untouched.
+- Run **13** to compare installed versions with the selected release, check imports and run the usual curated repairs. Step 13 reports mismatches even when `uv pip check` is clean. Use step 5 for the full set of core dependencies.
+
+Without step 5, the installers read `BASE_PATH/ComfyUI_<version>/requirements.txt` again, including local edits. When the checkout directory is absent and inheritance is enabled, steps 10, 11 and 13 can read the exact release tag from GitHub. Offline runs use local files only. If a download fails or arrives incomplete, the installer discards it. Step 13 continues other checks and the summary reports `completed with warnings`. Installing or enforcing an inherited frontend and generating a pinned launcher require a single exact frontend version. If that pin is unavailable, the installer stops with guidance before writing the launcher.
+
+The installers evaluate environment markers such as `python_version >= '3.11'` using the Python in `comfy_env`. An environment without pip or `packaging` can use the parser bundled with Python's `ensurepip`. If no parser is available and the release uses markers, install `packaging` in `comfy_env` and rerun the step.
+
 ### Package versions
 
 Edit `[packages]` in `config` to change a library version for either installer. Enter one named requirement per line. Exact versions, ranges and environment markers are supported. Use `package-name=-` to preserve a package, including its absence. PyAV uses the package name `av`. On Python 3.11 and newer, PyAV 18.1.1 supports DaSiWa hardware encoding and faster-whisper 1.2.1 audio decoding. The WebRTC defaults are aiortc 1.16.0 and aioice 0.15.1. Python 3.10 uses PyAV 17.1.0, aiortc 1.15.0 and aioice 0.10.2. Edit the entries for your Python version to override these defaults, or replace all entries for that package with a preservation entry such as `av=-`.
@@ -163,9 +193,15 @@ aioice==0.15.1 ; python_version >= '3.11'
 numpy==2.2.6 ; python_version < '3.11'
 numpy==2.3.0 ; python_version >= '3.11' and python_version < '3.14'
 numpy==2.3.5 ; python_version >= '3.14'
-transformers==5.13.1
+transformers==5.20.2
+tokenizers>=0.23.1,<0.24
+huggingface-hub>=1.31.0,<2
+click>=8.4.2,<9
+aiohttp>=3.11.8,<=3.15.1
 pillow>=11,<12
 ```
+
+ComfyUI `0.50.0` requires Tokenizers `0.22.2` or later. [Transformers 5.20.2](https://pypi.org/pypi/transformers/5.20.2/json) narrows that range to `>=0.23.1,<0.24`. [RvTools](https://github.com/r-vage/ComfyUI-RvTools) requires Python 3.11 or newer and Hugging Face Hub `>=1.31.0,<2`. [Hub 1.31.0](https://pypi.org/pypi/huggingface-hub/1.31.0/json) requires Click `>=8.4.2,<9`. Versions of `inference`, `inference-gpu` and `inference-cli` that require Click below `8.2` will still report a conflict in step 13.
 
 Core, custom-node and performance installs use the same constraints. Steps 10 and 11 also install missing listed packages, including on a fresh install. Step 10 looks for upgrades within the configured bounds. Step 11 enforces the list and the managed PyTorch stack. If the pins cannot be installed or verified, the step fails and logs the reason. Incompatible optional node requirements in step 8 produce a warning naming the node. The PyTorch stack, Nunchaku and the frontend use their dedicated settings.
 
@@ -180,7 +216,9 @@ The [ONNX Runtime packages](https://onnxruntime.ai/docs/get-started/with-python.
 
 If a previous installation contains both builds, close ComfyUI and run **11,13**. Step 11 checks that the selected build can resolve, removes the other distribution and reinstalls the selected build to restore the shared files. Steps 4 and 10 also handle this switch. Step 13 reports the available execution providers and warns about duplicate distributions, failed imports or a missing provider. It leaves the installed ONNX Runtime builds in place.
 
-To keep the current runtime untouched, replace the entries for both builds with `onnxruntime=-` and `onnxruntime-gpu=-`. Preserving an installed build protects the files shared with the other build. A custom node that explicitly requires the other distribution may still appear in the dependency report.
+On NVIDIA, `uv pip check` can report a missing `onnxruntime` dependency for packages such as `faster-whisper` and `insightface`. They declare the CPU distribution by name. Step 13 keeps those warnings visible and tests `from onnxruntime import InferenceSession` using the installed `onnxruntime-gpu` build. If the import and provider checks pass, keep the GPU build alone.
+
+To keep the current runtime untouched, replace the entries for both builds with `onnxruntime=-` and `onnxruntime-gpu=-`. Preserving an installed build protects the files shared with the other build.
 
 ### Easy and Skip
 
@@ -200,13 +238,13 @@ For an alias-only setup, update or add these entries under the existing `[settin
 
 ```ini
 DEFAULT_ALIAS=comfy1
-DEFAULT_FRONTEND_VERSION=1.61.13
+DEFAULT_FRONTEND_VERSION=inherit
 INSTALL_COMFYUI_FRONTEND=true
 PIN_FRONTEND_VERSION_IN_ALIAS=true
 CREATE_LAUNCHER_FILES=false
 ```
 
-With these settings, step 12 writes `comfy1` to the shell profile and adds `envact` if needed. Launching `comfy1` activates the environment, applies the configured frontend pin when both frontend switches are enabled, then starts ComfyUI. Running `envact` activates the environment on its own.
+With these settings, step 12 writes `comfy1` to the shell profile and adds `envact` if needed. Each launcher records its checkout's resolved frontend version. Launching `comfy1` activates the environment, applies that frontend pin, then starts ComfyUI. Running `envact` activates the environment on its own. Rerun step 12 to refresh an existing launcher after changing versions.
 
 The default is `CREATE_LAUNCHER_FILES=true`, including when the key is absent. Step 12 then also writes `start_<alias>.sh` on Linux. On Windows it writes `<alias>.ps1` and `<alias>.bat` and creates `envact.bat` if needed. Switching to alias-only mode preserves any previously generated files with their earlier settings.
 
@@ -242,7 +280,7 @@ The installer offers 13 steps. If you saved a selection from v0.14.1, increase e
 8. **Custom Node Dependencies** - Install requirements for active custom nodes; Manager-disabled and legacy `.disabled` nodes are skipped
 9. **Performance Libraries** - llama-cpp-python, verified official Flash Attention wheels, and a verified latest-source SageAttention build with a no-compile fallback
 10. **Upgrade/Pin Packages** - Upgrade selected direct packages without broadly upgrading already-compatible transitive runtime dependencies
-11. **Enforce Versions** - Install and verify the managed PyTorch stack, frontend, and configured package list
+11. **Enforce Versions** - Install and verify the managed PyTorch stack, frontend, ComfyUI release pins and configured packages
 12. **Launchers and shell aliases** - Add the chosen launch command and `envact` to the shell profile and optionally create launcher files under `BASE_PATH`
 13. **Compatibility Audit/Repair** - Check shared dependencies, apply curated repairs, and test core imports, ONNX Runtime providers, conflicting packages, and an installed MCP server
 
@@ -315,7 +353,7 @@ If you used the previous Nova repositories, check your saved workflows before di
 - [ComfyUI_Patches_ll](https://github.com/lldacing/ComfyUI_Patches_ll) - Performance patches
 
 #### Sampling & Scheduling
-- [RES4LYF](https://github.com/r-vage/RES4LYF) - Advanced samplers, schedulers, and noise types (fork)
+- [RES4LYF](https://github.com/ClownsharkBatwing/RES4LYF) - Advanced samplers, schedulers, and noise types
 - [sd-dynamic-thresholding](https://github.com/mcmonkeyprojects/sd-dynamic-thresholding) - Dynamic CFG thresholding
 - [SeedVarianceEnhancer](https://github.com/ChangeTheConstants/SeedVarianceEnhancer) - Adds diversity to Z-Image Turbo outputs
 - [ComfyUI-DyPE](https://github.com/wildminder/ComfyUI-DyPE) - Artifact-free 4K+ image generation
@@ -336,11 +374,11 @@ If you used the previous Nova repositories, check your saved workflows before di
 - [ComfyUI-TiledDiffusion](https://github.com/shiimizu/ComfyUI-TiledDiffusion) - Tiled diffusion and VAE processing for large images
 
 #### Specialized Models
-- [ComfyUI_PuLID_Flux_ll](https://github.com/r-vage/ComfyUI_PuLID_Flux_ll) - Face ID for Flux (project fork)
+- [ComfyUI_PuLID_Flux_ll](https://github.com/lldacing/ComfyUI_PuLID_Flux_ll) - Face ID for Flux
 - [ComfyUI-SUPIR](https://github.com/kijai/ComfyUI-SUPIR) - Super resolution
 - [ComfyUI_BiRefNet_ll](https://github.com/lldacing/ComfyUI_BiRefNet_ll) - Background removal
 - [comfyui-krea2edit](https://github.com/lbouaraba/comfyui-krea2edit) - Instruction-based Krea 2 image editing
-- [ComfyUI-Krea2T-Enhancer](https://github.com/capitan01R/ComfyUI-Krea2T-Enhancer) - Krea 2 prompt-adherence enhancement
+- [ComfyUI-Krea2T-Enhancer](https://github.com/r-vage/ComfyUI-Krea2T-Enhancer) - Krea 2 prompt-adherence enhancement
 - [ComfyUI-SCAIL-Pose](https://github.com/kijai/ComfyUI-SCAIL-Pose) - Pose estimation
 
 #### Audio & Media
@@ -349,7 +387,7 @@ If you used the previous Nova repositories, check your saved workflows before di
 - [comfyui-audio-expo](https://github.com/mattjohnpowell/comfyui-audio-expo) - Audio export utilities
 
 #### Video Processing
-- [ComfyUI-LTXVideo](https://github.com/r-vage/ComfyUI-LTXVideo) - LTX video generation
+- [ComfyUI-LTXVideo](https://github.com/Lightricks/ComfyUI-LTXVideo) - LTX video generation
 - [ComfyUI-VideoHelperSuite](https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite) - Video utilities
 - [ComfyUI-Frame-Interpolation](https://github.com/Fannovel16/ComfyUI-Frame-Interpolation) - Video frame interpolation
 - [ComfyUI-GIMM-VFI](https://github.com/kijai/ComfyUI-GIMM-VFI) - GIMM video frame interpolation
@@ -396,7 +434,7 @@ After step 12, open a new terminal and enter the launch alias shown in the compl
 comfy1
 ```
 
-The standalone and manual examples below use ComfyUI `0.48.0`.
+The standalone and manual examples below use ComfyUI `0.50.0`.
 
 #### Linux
 
@@ -410,7 +448,7 @@ The standalone and manual examples below use ComfyUI `0.48.0`.
 
 ```bash
 source /mnt/data/AI/comfy_env/bin/activate
-cd /mnt/data/AI/ComfyUI_0.48.0
+cd /mnt/data/AI/ComfyUI_0.50.0
 python main.py --disable-pinned-memory
 ```
 
@@ -432,7 +470,7 @@ D:\AI\comfy1.bat
 
 ```powershell
 & "D:\AI\comfy_env\Scripts\Activate.ps1"
-cd "D:\AI\ComfyUI_0.48.0"
+cd "D:\AI\ComfyUI_0.50.0"
 python main.py --disable-pinned-memory
 ```
 
@@ -452,7 +490,7 @@ source /mnt/data/AI/comfy_env/bin/activate
 
 Edit [custom-nodes.txt](custom-nodes.txt). Put one HTTPS repository URL per line. Start a line with `#` to add a category heading or to skip a URL during cloning. Blank lines can separate groups. For example, `https://github.com/r-vage/ComfyUI-RvTools` and the same URL ending in `.git` select the same node.
 
-Step 7 clones missing repositories and respects Manager-disabled nodes. Removing a URL removes it from future clone runs. Step 8 processes requirements for active nodes on disk, including manually installed nodes.
+Step 7 clones missing repositories and respects Manager-disabled nodes. Changing a URL affects future clones. Existing checkouts keep their Git remotes. Step 8 processes requirements for active nodes on disk, including manually installed nodes.
 
 ## 🐛 Troubleshooting
 
@@ -483,6 +521,8 @@ If `bz2` or another Python standard-library module cannot import, install the op
 
 Run step 13 after installing custom-node dependencies or changing pins. It runs `uv pip check` before and after attempting curated repairs. Package choices in `[packages]` take precedence over suggested version changes. A clean final check prints `pip check is clean after curated repair`. If conflicts remain, look for `Remaining tolerated or irreconcilable dependency conflicts` in the log.
 
+The **ComfyUI imports** summary covers the installed frontend package, workflow templates, embedded docs, AIMDO, Kitchen, ANGLE, Transformers, Tokenizers, Hugging Face Hub, Click and aiohttp even when the dependency report is clean. These checks skip absent distributions and warn on import failures. A successful import does not verify GPU acceleration.
+
 The import summary counts each distribution once, including the packages declaring conflicts and the dependencies they name. Each distinct import runs in a separate process with a 60-second timeout. `PASS` means the displayed import loaded, `FAIL` gives the error or timeout, and `SKIP` gives the reason a test could not run. For example, a report can contain both of these lines.
 
 ```text
@@ -494,7 +534,7 @@ Here, the import loaded with NumPy 2.3.0 and the installed version still falls o
 
 ### Shell Aliases Not Working
 
-To refresh an existing alias after an upgrade, keep `DEFAULT_ALIAS` set to the name you already use. In `config`, set `DEFAULT_FRONTEND_VERSION` to the version you want (`1.61.13` for this release) and enable `INSTALL_COMFYUI_FRONTEND` and `PIN_FRONTEND_VERSION_IN_ALIAS`.
+To refresh an existing alias after an upgrade, keep `DEFAULT_ALIAS` set to the name you already use. In `config`, set `DEFAULT_FRONTEND_VERSION=inherit` or supply an explicit version and enable `INSTALL_COMFYUI_FRONTEND` and `PIN_FRONTEND_VERSION_IN_ALIAS`.
 
 Check that `BASE_PATH` and `DEFAULT_COMFYUI_VERSION` identify the intended checkout. Run the installer, choose **Skip** (`S`), select only **12**, and confirm.
 
@@ -505,7 +545,7 @@ Open a new terminal, or reload the profile in your current shell. To inspect the
 - **Fish** — Run `source ~/.config/fish/config.fish`, then `functions comfy1`.
 - **PowerShell** — Run `. $PROFILE.CurrentUserAllHosts`, then `(Get-Command comfy1 -CommandType Function).Definition`.
 
-With the example settings, the definition shows `comfyui-frontend-package==1.61.13` before `main.py`. Step 12 records the pin in the profile. The next launch of `comfy1` applies it to the shared environment.
+For ComfyUI `0.50.0`, the inherited pin appears as `comfyui-frontend-package==1.62.3` before `main.py`. The next launch of `comfy1` applies it to the shared environment.
 
 ### Windows: Execution Policy Error
 

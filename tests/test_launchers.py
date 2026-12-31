@@ -109,9 +109,9 @@ class LauncherTests(unittest.TestCase):
             expected_pin = ["pip", "install", "-q", "--no-deps", "--python", pin_python,
                             "comfyui-frontend-package==1.59.6"]
 
-            def generate(options, success=True):
+            def generate(options, success=True, answers="s\n12\ny\n"):
                 config.write_text(options, encoding="utf-8")
-                result = subprocess.run(install, cwd=root, env=env, input="s\n12\ny\n",
+                result = subprocess.run(install, cwd=root, env=env, input=answers,
                                         capture_output=True, text=True, errors="replace", timeout=30)
                 self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
                 if success:
@@ -167,6 +167,74 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(profile.read_bytes(), before)
             generate(off.replace("PYTORCH_WHEEL_VARIANT=cpu", "PYTORCH_WHEEL_VARIANT=cu130"))
             self.assertEqual(invoke(launch), [expected_pin, expected_args[1:]])
+
+            requirements = checkout / "requirements.txt"
+            requirements.write_text(
+                "ComfyUI_frontend_package == 7.8.9 ; python_version >= '3'  # checkout pin\n"
+                "comfyui-frontend-package==6.5.4 ; python_version < '3'\n", encoding="utf-8-sig")
+            inherit = settings.replace("DEFAULT_FRONTEND_VERSION=1.59.6", "DEFAULT_FRONTEND_VERSION=inherit")
+            # Switch from a manual version in Easy mode. The launcher gets the
+            # exact version but the saved config should follow future releases.
+            previous = settings.replace("DEFAULT_COMFYUI_VERSION=0.46.0", "DEFAULT_COMFYUI_VERSION=0.45.0")
+            defaults = "\n\n0.46.0\n" + "\n" * (2 if windows else 3)  # Linux also asks about the CUDA toolkit.
+            generate(previous, answers=defaults + "inherit\n\ncomfy1\n" + "\n" * 6 + "12\ny\ny\n")
+            saved_config = config.read_text(encoding="utf-8")
+            self.assertIn("DEFAULT_FRONTEND_VERSION=inherit\n", saved_config)
+            self.assertIn("DEFAULT_COMFYUI_VERSION=0.46.0\n", saved_config)
+            resolved_pin = [*expected_pin[:-1], "comfyui-frontend-package==7.8.9"]
+            self.assertEqual(invoke(launch), [resolved_pin, expected_args])
+            self.assertEqual(invoke(launch_file), [resolved_pin, expected_args])
+            requirements.write_text("comfyui-frontend-package==8.0.0\n")
+            generate(inherit.replace("DEFAULT_FRONTEND_VERSION=inherit\n", ""))
+            self.assertEqual(invoke(launch)[0][-1], "comfyui-frontend-package==8.0.0")
+
+            # Only the disposable environment sees this simulated GitHub endpoint.
+            # Each run must look up the latest release once and save the policy.
+            for key in ("UV_OFFLINE", "PIP_NO_INDEX", "UV_NO_INDEX"):
+                env.pop(key, None)
+            lookups = root / "latest-lookups"
+            env.update(TEST_LOOKUPS=str(lookups), TEST_TAG="v0.46.0")
+            (site / "sitecustomize.py").write_text(
+                "import io, json, os, urllib.request\n"
+                "def latest(url, timeout):\n"
+                "    assert url.endswith('/ComfyUI/releases/latest')\n"
+                "    with open(os.environ['TEST_LOOKUPS'], 'a') as log: log.write('x')\n"
+                "    data = dict(tag_name=os.environ['TEST_TAG'], draft=False, prerelease=False)\n"
+                "    response = io.BytesIO(json.dumps(data).encode())\n"
+                "    response.status, response.headers = 200, {}\n"
+                "    return response\n"
+                "urllib.request.urlopen = latest\n"
+            )
+            answers = defaults.replace("0.46.0", "inherit") + "inherit\n\ncomfy1\n" + "\n" * 6 + "12\ny\ny\n"
+            generate(settings, answers=answers)
+            automatic = config.read_text(encoding="utf-8")
+            self.assertIn("DEFAULT_COMFYUI_VERSION=inherit\n", automatic)
+            self.assertIn("DEFAULT_FRONTEND_VERSION=inherit\n", automatic)
+            self.assertEqual(invoke(launch_file)[0][-1], "comfyui-frontend-package==8.0.0")
+            env["TEST_TAG"] = "v0.47.0"
+            newer = base / "ComfyUI_0.47.0"
+            newer.mkdir()
+            (newer / "requirements.txt").write_text("comfyui-frontend-package==8.1.0\n")
+            (newer / "main.py").write_text(recorder)
+            generate(automatic)
+            self.assertEqual(invoke(launch_file)[0][-1], "comfyui-frontend-package==8.1.0")
+            self.assertIn("ComfyUI_0.47.0", standalone[0].read_text(encoding="utf-8-sig"))
+            before = [file.read_bytes() for file in [profile, *standalone]]
+            env["TEST_TAG"] = "v0.48.0"  # No local checkout for this tag.
+            generate(automatic, False)
+            env["UV_OFFLINE"] = "1"
+            generate(automatic, False)
+            self.assertEqual([file.read_bytes() for file in [profile, *standalone]], before)
+            self.assertEqual(lookups.read_text(), "xxx")
+
+            requirements.write_text("comfyui-frontend-package>=9.0.0\n")
+            before = [file.read_bytes() for file in [profile, *standalone]]
+            generate(inherit, False)
+            self.assertEqual([file.read_bytes() for file in [profile, *standalone]], before)
+            generate(inherit.replace("PIN_FRONTEND_VERSION_IN_ALIAS=true", "PIN_FRONTEND_VERSION_IN_ALIAS=false"))
+            self.assertEqual(invoke(launch), [expected_args])
+            generate(inherit.replace("INSTALL_COMFYUI_FRONTEND=true", "INSTALL_COMFYUI_FRONTEND=false"))
+            self.assertEqual(invoke(launch_file), [expected_args])
             if windows:
                 self.assertIn(unrelated, profile.read_text(encoding="utf-8-sig"))
                 for unsafe in (b"function comfy1 {\n", b"function comfy1 {}\nfunction Comfy1 {}\n"):

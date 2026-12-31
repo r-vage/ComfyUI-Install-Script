@@ -110,6 +110,7 @@ for key in "${setting_keys[@]}"; do
     value="${settings[linux.$key]-${settings[settings.$key]-}}"
     line_number="${setting_lines[linux.$key]-${setting_lines[settings.$key]-}}"
     case "$key" in
+        DEFAULT_FRONTEND_VERSION) value="${value:-inherit}" ;;
         BASE_PATH|USER_*_PATH)
             case "$value" in \"*\"|\'*\') value="${value:1:${#value}-2}" ;; esac ;;
         COMFYUI_LAUNCH_ARGS) ;;
@@ -339,7 +340,7 @@ if [ "$CONFIG_MODE" = "easy" ]; then
             if selected_channel=$(normalize_wheel_channel "$channel"); then PYTORCH_WHEEL_VARIANT="$selected_channel"; break; fi
         done
     fi
-    prompt_text INPUT_COMFYUI_VERSION "ComfyUI version" "$DEFAULT_COMFYUI_VERSION"
+    prompt_text INPUT_COMFYUI_VERSION "ComfyUI version (inherit for the latest stable release)" "$DEFAULT_COMFYUI_VERSION"
     if [ "$INPUT_COMFYUI_VERSION" = "-" ]; then
         MANAGE_COMFYUI=false
         INPUT_COMFYUI_VERSION="$DEFAULT_COMFYUI_VERSION"
@@ -362,7 +363,7 @@ if [ "$CONFIG_MODE" = "easy" ]; then
     case "$FRONTEND_POLICY" in
         true)
             INSTALL_COMFYUI_FRONTEND=true
-            prompt_text INPUT_FRONTEND_VERSION "Frontend version" "$DEFAULT_FRONTEND_VERSION"
+            prompt_text INPUT_FRONTEND_VERSION "Frontend version (inherit from ComfyUI or enter a version)" "$DEFAULT_FRONTEND_VERSION"
             if [ "$INPUT_FRONTEND_VERSION" = "-" ]; then
                 MANAGE_FRONTEND=false
                 INPUT_FRONTEND_VERSION="$DEFAULT_FRONTEND_VERSION"
@@ -442,8 +443,20 @@ USER_OUTPUT_PATH=$(resolve_shared_path "$USER_OUTPUT_PATH" output "$SYMLINK_OUTP
 USER_USERDATA_PATH=$(resolve_shared_path "$USER_USERDATA_PATH" user "$SYMLINK_USER")
 USER_CUSTOM_NODES_PATH=$(resolve_shared_path "$USER_CUSTOM_NODES_PATH" custom_nodes "$SYMLINK_CUSTOM_NODES")
 
-COMFYUI_VERSION="v${INPUT_COMFYUI_VERSION}"
-COMFYUI_DIR_NAME="ComfyUI_${INPUT_COMFYUI_VERSION}"
+# Save the user's choice separately from the concrete release used by this run.
+COMFYUI_VERSION=""
+COMFYUI_DIR=""
+set_comfy_release() {
+    COMFYUI_VERSION="v$1"
+    COMFYUI_DIR_NAME="ComfyUI_$1"
+    COMFYUI_DIR="$COMFYUI_PARENT_DIR/$COMFYUI_DIR_NAME"
+}
+if [[ "${INPUT_COMFYUI_VERSION,,}" == inherit ]]; then
+    INPUT_COMFYUI_VERSION=inherit
+else
+    set_comfy_release "$INPUT_COMFYUI_VERSION"
+fi
+if [[ "${INPUT_FRONTEND_VERSION,,}" == inherit ]]; then INPUT_FRONTEND_VERSION=inherit; fi
 COMFYUI_FRONTEND_VERSION="$INPUT_FRONTEND_VERSION"
 COMFYUI_ALIAS="$INPUT_ALIAS"
 COMFYUI_WAS_CLONED=false
@@ -468,15 +481,15 @@ append_uv_files() {
 }
 append_uv_files --constraint "${UV_CONSTRAINT-}"
 MANAGED_PINS=("${PACKAGE_PINS[@]}")
-if $MANAGE_FRONTEND && $INSTALL_COMFYUI_FRONTEND; then
+if ! $MANAGE_FRONTEND || ! $INSTALL_COMFYUI_FRONTEND; then
+    PACKAGE_EXCLUDES+=(comfyui-frontend-package)
+elif [[ "$INPUT_FRONTEND_VERSION" != inherit ]]; then
     frontend_pin="comfyui-frontend-package==$COMFYUI_FRONTEND_VERSION"
     MANAGED_PINS+=("$frontend_pin")
     # A checkout may name a different exact frontend than the one selected.
     printf '%s\n' "$frontend_pin" > "$RUN_TMP/frontend.txt"
     append_uv_files --overrides "${UV_OVERRIDE-}"
     UV_POLICY_ARGS+=(--overrides "$RUN_TMP/frontend.txt")
-else
-    PACKAGE_EXCLUDES+=(comfyui-frontend-package)
 fi
 $MANAGE_PYTORCH || PACKAGE_EXCLUDES+=(torch torchvision torchaudio)
 append_uv_files --excludes "${UV_EXCLUDE-}"
@@ -790,9 +803,12 @@ sharing_summary() {
 
 echo "──────────────────────────────────────────"
 echo "Resolved configuration ($CONFIG_MODE):"
-$MANAGE_COMFYUI && echo "  ComfyUI Version: $COMFYUI_VERSION" || echo "  ComfyUI Version: Preserved (location uses $COMFYUI_DIR_NAME)"
+release_label="${COMFYUI_VERSION:-latest stable release (inherit)}"
+$MANAGE_COMFYUI && echo "  ComfyUI Version: $release_label" || echo "  ComfyUI Version: Preserved (location uses $release_label)"
 if ! $MANAGE_FRONTEND; then
     echo "  ComfyUI Frontend: Preserved"
+elif $INSTALL_COMFYUI_FRONTEND && [[ "$INPUT_FRONTEND_VERSION" == inherit ]]; then
+    echo "  ComfyUI Frontend: inherit from $release_label requirements.txt"
 elif $INSTALL_COMFYUI_FRONTEND; then
     echo "  ComfyUI Frontend Version: $COMFYUI_FRONTEND_VERSION"
 else
@@ -820,7 +836,7 @@ fi
 echo "  Shell: $DETECTED_SHELL ($SHELL_CONFIG_FILE)"
 echo ""
 echo "  Base Path: $BASE_PATH"
-echo "  ComfyUI Location: $COMFYUI_PARENT_DIR/$COMFYUI_DIR_NAME"
+if [[ -n "$COMFYUI_DIR" ]]; then echo "  ComfyUI Location: $COMFYUI_DIR"; fi
 echo "  Virtual Env: $VENV_PATH"
 $MANAGE_LAUNCHER && echo "  Aliases: $COMFYUI_ALIAS (launch), envact (activate venv)" || echo "  Launchers: Preserved"
 $MANAGE_LAUNCHER && echo "  Create standalone launcher files: $CREATE_LAUNCHER_FILES"
@@ -858,12 +874,16 @@ fi
 
 offer_save_defaults() {
     [[ "$CONFIG_MODE" == easy ]] || return 0
-    local answer python_cmd key manage_var
+    local answer python_cmd key manage_var save_release=false
     local updates=()
     read -r -p "Save successful choices in config? (y/N) " answer || return 0
     [[ "$answer" =~ ^[Yy]$ ]] || return 0
     if { $STEP_2 || $STEP_11; } && $MANAGE_PYTORCH; then updates+=("PYTORCH_WHEEL_VARIANT=$PYTORCH_WHEEL_VARIANT"); fi
-    if $STEP_5 && $MANAGE_COMFYUI; then updates+=("DEFAULT_COMFYUI_VERSION=$INPUT_COMFYUI_VERSION"); fi
+    # Keep the selected release and frontend policy together on package and launcher reruns.
+    if $STEP_5 || $STEP_10 || $STEP_11 || $STEP_12 || [[ -f "$RUN_TMP/comfy-constraints.txt" ]]; then
+        save_release=true
+    fi
+    if $save_release && $MANAGE_COMFYUI; then updates+=("DEFAULT_COMFYUI_VERSION=$INPUT_COMFYUI_VERSION"); fi
     if $STEP_5; then
         for key in MODELS INPUT OUTPUT USER CUSTOM_NODES; do
             manage_var="MANAGE_SYMLINK_$key"
@@ -871,9 +891,9 @@ offer_save_defaults() {
             ${!manage_var} && updates+=("$key=${!key}")
         done
     fi
-    if { $STEP_2 || $STEP_4 || $STEP_5 || $STEP_8 || $STEP_10 || $STEP_11; } && $MANAGE_FRONTEND; then
+    if { $STEP_2 || $STEP_4 || $STEP_8 || $save_release; } && $MANAGE_FRONTEND; then
         updates+=("INSTALL_COMFYUI_FRONTEND=$INSTALL_COMFYUI_FRONTEND")
-        $INSTALL_COMFYUI_FRONTEND && updates+=("DEFAULT_FRONTEND_VERSION=$COMFYUI_FRONTEND_VERSION")
+        $INSTALL_COMFYUI_FRONTEND && updates+=("DEFAULT_FRONTEND_VERSION=$INPUT_FRONTEND_VERSION")
     fi
     if $STEP_3 && $MANAGE_NUNCHAKU; then updates+=("INSTALL_NUNCHAKU=$INSTALL_NUNCHAKU"); fi
     if $STEP_9 && [[ "$CUDA_TOOLKIT_POLICY" != preserve ]]; then updates+=("INSTALL_MATCHING_CUDA_TOOLKIT=$INSTALL_MATCHING_CUDA_TOOLKIT"); fi
@@ -1041,11 +1061,13 @@ NEEDS_COMFYUI=false
 for step_var in STEP_7 STEP_8 STEP_9 STEP_12; do
     ${!step_var} && NEEDS_COMFYUI=true
 done
-COMFYUI_DIR="$COMFYUI_PARENT_DIR/$COMFYUI_DIR_NAME"
-if $NEEDS_COMFYUI && ! $STEP_5 && [ ! -d "$COMFYUI_DIR" ] && [ "${COMFY_INSTALLER_TEST_COMFYUI_PRESENT:-0}" != "1" ]; then
-    echo "Selected steps require an existing ComfyUI checkout at $COMFYUI_DIR because step 5 was omitted." >&2
-    exit 1
-fi
+check_selected_checkout() {
+    if $NEEDS_COMFYUI && ! $STEP_5 && [ ! -d "$COMFYUI_DIR" ] && [ "${COMFY_INSTALLER_TEST_COMFYUI_PRESENT:-0}" != "1" ]; then
+        echo "Selected steps require an existing ComfyUI checkout at $COMFYUI_DIR. Include step 5 to install it." >&2
+        exit 1
+    fi
+}
+if [[ -n "$COMFYUI_DIR" ]]; then check_selected_checkout; fi
 
 # Display selected steps
 echo ""
@@ -1282,6 +1304,24 @@ echo "✓ uv installed successfully"
 
 fi  # End STEP_1
 
+# A fresh install first needs Python. Steps 1-4 alone need no release lookup.
+if [[ "$INPUT_COMFYUI_VERSION" == inherit ]]; then
+    release_required=false
+    if $STEP_5 || $STEP_6 || $NEEDS_COMFYUI || $STEP_10 || $STEP_11; then release_required=true; fi
+    if $release_required || $STEP_13; then
+        CURRENT_STEP="ComfyUI release selection"
+        if "$VENV_PYTHON" -I "$SUPPORT" latest-comfy "$RUN_TMP"; then
+            set_comfy_release "$(< "$RUN_TMP/comfy-version.txt")"
+            echo "ComfyUI Location: $COMFYUI_DIR"
+            check_selected_checkout
+        elif $release_required; then
+            exit 1
+        else
+            warn "Skipping the ComfyUI release comparison. Continuing the environment audit."
+        fi
+    fi
+fi
+
 # ============================================================================
 # Inspect unmanaged versions only when selected dependency work needs exact
 # constraints. A missing preserved package gets an impossible local constraint,
@@ -1468,8 +1508,6 @@ echo "  [5/13] Installing ComfyUI Core"
 echo "═══════════════════════════════════════════════════════════════════"
 echo ""
 
-COMFYUI_DIR="${COMFYUI_PARENT_DIR}/${COMFYUI_DIR_NAME}"
-
 # Check if ComfyUI is already cloned
 if [ ! -d "$COMFYUI_DIR/.git" ]; then
     echo "Cloning ComfyUI repository to $COMFYUI_DIR..."
@@ -1519,23 +1557,48 @@ else
         fi
     fi
 fi
+fi  # Checkout is now at the selected version.
 
-# Install ComfyUI base requirements
-echo ""
-echo "Installing ComfyUI dependencies..."
-cd "$COMFYUI_DIR"
+# Read the selected checkout only after step 5 has switched versions.
+comfy_steps=()
+for number in 5 6 8 9 10 11; do
+    step_var="STEP_$number"
+    ${!step_var} && comfy_steps+=("$number")
+done
+if $STEP_12 && $MANAGE_FRONTEND && $INSTALL_COMFYUI_FRONTEND && $PIN_FRONTEND_VERSION_IN_ALIAS &&
+        [[ "$INPUT_FRONTEND_VERSION" == inherit ]]; then
+    comfy_steps+=(12)
+fi
+$STEP_13 && comfy_steps+=(13)
+if (( ${#comfy_steps[@]} )) && [[ -n "$COMFYUI_VERSION" ]]; then
+    CURRENT_STEP="step ${comfy_steps[0]}"
+    "$VENV_PYTHON" -I "$SUPPORT" prepare-comfy "$COMFYUI_DIR" "$COMFYUI_VERSION" "$RUN_TMP" \
+        "$INPUT_FRONTEND_VERSION" "${comfy_steps[@]}"
+    if [[ -f "$RUN_TMP/comfy-warning" ]]; then RUN_WARNINGS=true; fi
+    if [[ -f "$RUN_TMP/frontend-version.txt" ]]; then
+        COMFYUI_FRONTEND_VERSION=$(< "$RUN_TMP/frontend-version.txt")
+    fi
+    if [[ -f "$RUN_TMP/comfy-constraints.txt" ]]; then
+        UV_POLICY_ARGS+=(--constraint "$RUN_TMP/comfy-constraints.txt")
+        MCP_POLICY_ARGS+=(--constraint "$RUN_TMP/comfy-constraints.txt")
+    fi
+    if [[ -f "$RUN_TMP/comfy-pins.txt" ]]; then
+        mapfile -t comfy_pins < "$RUN_TMP/comfy-pins.txt"
+        MANAGED_PINS+=("${comfy_pins[@]}")
+    fi
+fi
 
-echo "Using package constraints from $SETTINGS_FILE"
-install_packages -r requirements.txt
-
+if $STEP_5; then
+    echo ""
+    echo "Installing ComfyUI dependencies..."
+    cd "$COMFYUI_DIR"
+    echo "Using package constraints from $SETTINGS_FILE"
+    install_packages -r requirements.txt
 fi  # End STEP_5
 
 # ============================================================================
 # Configure Shared/Local ComfyUI Directories
 # ============================================================================
-
-# Ensure COMFYUI_DIR is set (may not be if STEP_5 was skipped)
-COMFYUI_DIR="${COMFYUI_DIR:-${COMFYUI_PARENT_DIR}/${COMFYUI_DIR_NAME}}"
 
 echo ""
 echo "═══════════════════════════════════════════════════════════════════"
@@ -1716,9 +1779,6 @@ echo "  [7/13] Cloning Custom Nodes"
 echo "═══════════════════════════════════════════════════════════════════"
 echo ""
 
-# Ensure COMFYUI_DIR is set (may not be if STEP_5 was skipped)
-COMFYUI_DIR="${COMFYUI_DIR:-${COMFYUI_PARENT_DIR}/${COMFYUI_DIR_NAME}}"
-
 CUSTOM_NODES_DIR="$COMFYUI_DIR/custom_nodes"
 
 # Create custom_nodes directory if it doesn't exist
@@ -1775,8 +1835,6 @@ echo "  [8/13] Installing Custom Node Dependencies"
 echo "═══════════════════════════════════════════════════════════════════"
 echo ""
 
-# Ensure COMFYUI_DIR and CUSTOM_NODES_DIR are set
-COMFYUI_DIR="${COMFYUI_DIR:-${COMFYUI_PARENT_DIR}/${COMFYUI_DIR_NAME}}"
 CUSTOM_NODES_DIR="${CUSTOM_NODES_DIR:-$COMFYUI_DIR/custom_nodes}"
 
 
@@ -1929,9 +1987,6 @@ echo "════════════════════════�
 echo "  [12/13] Configuring Shell Aliases"
 echo "═══════════════════════════════════════════════════════════════════"
 echo ""
-
-# Ensure COMFYUI_DIR is set (may not be if STEP_5 was skipped)
-COMFYUI_DIR="${COMFYUI_DIR:-${COMFYUI_PARENT_DIR}/${COMFYUI_DIR_NAME}}"
 
 LAUNCHER_SCRIPT="$COMFYUI_PARENT_DIR/start_${COMFYUI_ALIAS}.sh"
 LAUNCH_ARG_WORDS=$(launcher_args linux)
@@ -2322,6 +2377,7 @@ if $STEP_13; then
         fi
     fi
     "$VENV_PYTHON" -I "$SUPPORT" check-onnx || warn "ONNX Runtime import or provider verification failed."
+    "$VENV_PYTHON" -I "$SUPPORT" check-comfy-imports || warn "One or more installed ComfyUI dependencies failed to import."
     if distribution_installed sageattention; then
         if sage_attention_is_modern && verify_sage_attention; then
             echo "✓ SageAttention verification"
@@ -2348,8 +2404,8 @@ if $STEP_13; then
     fi
     rm -f "$PIP_CHECK_BEFORE" "$PIP_CHECK_AFTER"
 
-    if ! "$VENV_PATH/bin/python" "$SUPPORT" verify "${MANAGED_PINS[@]}"; then
-        warn "Installed packages differ from config. Step 11 enforces the listed packages."
+    if ! "$VENV_PYTHON" -I "$SUPPORT" verify-audit "$RUN_TMP" "${MANAGED_PINS[@]}"; then
+        warn "Installed packages differ from config or ComfyUI requirements. Check steps 5 and 11."
     fi
     mcp_audit_args=()
     $STEP_6 && mcp_audit_args+=(--required)
@@ -2398,8 +2454,10 @@ print_directory_state "Input" "$COMFYUI_DIR/input" "$SYMLINK_INPUT"
 print_directory_state "Output" "$COMFYUI_DIR/output" "$SYMLINK_OUTPUT"
 print_directory_state "User Data" "$COMFYUI_DIR/user" "$SYMLINK_USER"
 print_directory_state "Custom Nodes" "$COMFYUI_DIR/custom_nodes" "$SYMLINK_CUSTOM_NODES"
-else
+elif [[ -n "$COMFYUI_DIR" ]]; then
     echo "ComfyUI Checkout: not modified (configured location: $COMFYUI_DIR)"
+else
+    echo "ComfyUI checkout unchanged."
 fi
 if [ -n "$CONFIGURED_SHELLS" ]; then
     echo "Shell Config(s): $CONFIGURED_SHELLS"
@@ -2416,7 +2474,7 @@ if grep -q "alias ${COMFYUI_ALIAS}=" "$HOME/.bashrc" 2>/dev/null || \
     echo "  Shell alias: ${COMFYUI_ALIAS} (reload the shell profile first)"
     echo "  Venv alias:  ${ENVACT_ALIAS}"
 fi
-if [ -x "$VENV_PATH/bin/python" ] && [ -f "$COMFYUI_DIR/main.py" ]; then
+if [ -n "$COMFYUI_DIR" ] && [ -x "$VENV_PATH/bin/python" ] && [ -f "$COMFYUI_DIR/main.py" ]; then
     if $STEP_12 || LAUNCH_ARG_WORDS=$(launcher_args linux); then
         printf '  Manual: source %q && cd %q && command python main.py %s\n' \
             "$VENV_PATH/bin/activate" "$COMFYUI_DIR" "$LAUNCH_ARG_WORDS"

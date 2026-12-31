@@ -10,10 +10,13 @@ import shlex
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
+from http.client import HTTPException
 from importlib.metadata import PackageNotFoundError, distribution, version
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 
 def check_environment(directory, expected=""):
@@ -29,24 +32,50 @@ def check_environment(directory, expected=""):
     print(f"Verified Python {current} in {directory}.")
 
 
+def requirement_parser():
+    try:
+        from packaging.requirements import Requirement
+        return Requirement
+    except ImportError:
+        pass
+    try:
+        from pip._vendor.packaging.requirements import Requirement
+        return Requirement
+    except ImportError:
+        pass
+
+    # uv can create an environment without pip. Read the parser from Python's
+    # ensurepip wheel without installing pip or consulting a package index.
+    directories = [Path(sysconfig.get_path("stdlib")) / "ensurepip" / "_bundled"]
+    if wheel_dir := sysconfig.get_config_var("WHEEL_PKG_DIR"):
+        directories.append(Path(wheel_dir))
+    for directory in directories:
+        for wheel in directory.glob("pip-*.whl"):
+            sys.path.insert(0, str(wheel))
+            try:
+                from pip._vendor.packaging.requirements import Requirement
+                return Requirement
+            except ImportError:
+                continue
+            finally:
+                sys.path.pop(0)
+    return None
+
+
 def verify_packages(requirements):
     if not requirements:
         return True
-    try:
-        from packaging.requirements import Requirement
-    except ImportError:
-        try:
-            from pip._vendor.packaging.requirements import Requirement
-        except ImportError:
-            # An existing uv-created environment may have neither pip nor packaging.
-            env = os.environ.copy()
-            for key in ("UV_OVERRIDE", "UV_EXCLUDE", "UV_CONSTRAINT"):
-                env.pop(key, None)
-            result = subprocess.run(
-                ["uv", "pip", "install", "--check", "--no-deps", "--no-index",
-                 "--python", sys.executable, *requirements], env=env, check=False,
-            )
-            return result.returncode == 0
+    Requirement = requirement_parser()
+    if Requirement is None:
+        # An existing uv-created environment may have neither pip nor packaging.
+        env = os.environ.copy()
+        for key in ("UV_OVERRIDE", "UV_EXCLUDE", "UV_CONSTRAINT"):
+            env.pop(key, None)
+        result = subprocess.run(
+            ["uv", "pip", "install", "--check", "--no-deps", "--no-index",
+             "--python", sys.executable, *requirements], env=env, check=False,
+        )
+        return result.returncode == 0
 
     success = True
     for spec in requirements:
@@ -67,6 +96,169 @@ def verify_packages(requirements):
 ONNX_CPU = "onnxruntime"
 ONNX_GPU = "onnxruntime-gpu"
 ONNX_BUILDS = {ONNX_CPU, ONNX_GPU}
+FRONTEND = "comfyui-frontend-package"
+
+
+def offline():
+    return any(os.getenv(key, "").lower() in {"1", "true", "yes", "on"}
+               for key in ("UV_OFFLINE", "UV_NO_INDEX", "PIP_NO_INDEX"))
+
+
+def download_release_text(url, label):
+    """Read one complete GitHub response with a bounded download size."""
+    limit = 256 * 1024
+    with urlopen(url, timeout=10) as response:
+        if response.status != 200:
+            raise ValueError(f"Expected a complete {label}, got HTTP {response.status}")
+        length = response.headers.get("Content-Length")
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"Unexpectedly large {label}")
+    if length is not None and len(data) != int(length):
+        raise ValueError(f"Incomplete {label} (expected {length} bytes, got {len(data)})")
+    return data.decode("utf-8-sig")
+
+
+def latest_comfy_version():
+    """Resolve the project's latest published release once, before choosing a checkout."""
+    url = "https://api.github.com/repos/Comfy-Org/ComfyUI/releases/latest"
+    try:
+        if offline():
+            raise ValueError("Offline mode is enabled")
+        release = json.loads(download_release_text(url, "ComfyUI release response"))
+        if (not isinstance(release, dict) or release.get("draft") is not False
+                or release.get("prerelease") is not False):
+            raise ValueError("GitHub did not return a published stable release")
+        tag = release.get("tag_name")
+        if not isinstance(tag, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+            raise ValueError(f"Unexpected ComfyUI release tag {tag!r}")
+        return tag[1:]
+    except (OSError, ValueError, HTTPException) as error:
+        raise ValueError(f"Cannot resolve the latest stable ComfyUI release. {error}. "
+                         "Set DEFAULT_COMFYUI_VERSION to an exact version or retry online.") from error
+
+
+def release_requirements(checkout, tag, *, allow_download):
+    """Prefer the file uv installs, including local edits. Never consult the default branch."""
+    path = Path(checkout) / "requirements.txt"
+    if path.is_file():
+        return str(path), path.read_text(encoding="utf-8-sig")
+    if not allow_download or path.parent.exists():
+        raise FileNotFoundError(f"Missing {path}")
+    if offline():
+        raise ValueError(f"Offline and missing {path}")
+    if not re.fullmatch(r"v[0-9][A-Za-z0-9._-]*", tag):
+        raise ValueError(f"Invalid ComfyUI release tag {tag!r}")
+    url = f"https://raw.githubusercontent.com/Comfy-Org/ComfyUI/refs/tags/{tag}/requirements.txt"
+    return url, download_release_text(url, f"requirements file for {tag}")
+
+
+def named_requirements(text):
+    """Extract active package names and version bounds, never install options or URLs."""
+    Requirement = requirement_parser()
+    for line in text.splitlines():
+        line = re.split(r"\s+#", line.strip(), 1)[0].strip()
+        if not line or line.startswith(("#", "-")):
+            continue
+        if Requirement:
+            try:
+                req = Requirement(line)
+            except ValueError:
+                continue  # Step 5 still passes the original file to uv.
+            if req.url or (req.marker and not req.marker.evaluate()):
+                continue
+            name, spec = req.name, str(req.specifier)
+        else:
+            # Some minimal Python builds also omit ensurepip.
+            if ";" in line:
+                raise ValueError(f"Cannot evaluate the marker in {line!r}. Install packaging in comfy_env.")
+            match = re.fullmatch(r"([a-zA-Z0-9][\w.-]*)\s*([<>=!~][a-zA-Z0-9.+*!<>=~, _-]*)?", line)
+            if not match:
+                continue
+            name, spec = match[1], (match[2] or "").replace(" ", "")
+        yield re.sub(r"[-_.]+", "-", name.lower()), spec
+
+
+def prepare_comfy(checkout, tag, directory, frontend, *steps):
+    """Resolve once per run, after any checkout change and before installing its requirements."""
+    directory = Path(directory)
+
+    def warn(message):
+        # The installers use this signal for the run summary while continuing the audit.
+        (directory / "comfy-warning").touch()
+        print(f"Warning: {message}")
+
+    steps = set(steps)
+    excludes = directory / "excludes.txt"
+    preserved = set(excludes.read_text(encoding="utf-8-sig").splitlines()) if excludes.exists() else set()
+    inherit = frontend.lower() == "inherit" and FRONTEND not in preserved
+    require_pin = inherit and bool(steps.intersection({"5", "10", "11", "12"}))
+    # Following the latest core release also selects its other package pins
+    # when the user has explicitly overridden or disabled the frontend.
+    follow_release = inherit or (directory / "comfy-version.txt").is_file()
+    lookup = follow_release and bool(steps.intersection({"10", "11", "13"})) and "5" not in steps
+    if not (require_pin or lookup or "5" in steps or (Path(checkout) / "requirements.txt").is_file()):
+        if "13" in steps:
+            warn(f"Checkout requirements skipped (no requirements.txt for {tag}).")
+        return
+    try:
+        source, text = release_requirements(checkout, tag, allow_download=lookup)
+    except (OSError, ValueError, HTTPException) as error:
+        message = f"Cannot read ComfyUI {tag} requirements. {error}. Run step 5 to obtain the checkout."
+        if require_pin or "5" in steps or (lookup and steps.intersection({"10", "11"})):
+            raise ValueError(message) from error
+        warn(message)
+        return
+
+    print(f"ComfyUI {tag} requirements from {source}")
+    try:
+        requirements = list(named_requirements(text))
+    except ValueError as error:
+        if steps != {"13"}:
+            raise
+        warn(f"Skipping ComfyUI {tag} requirements. {error}")
+        return
+    if inherit:
+        pins = {spec for name, spec in requirements if name == FRONTEND}
+        # This value is embedded in shell commands. Accept a single literal version only.
+        if len(pins) != 1 or not re.fullmatch(r"==[0-9][a-zA-Z0-9._+-]*", next(iter(pins))):
+            message = (f"Expected one exact {FRONTEND}==VERSION in {source}. "
+                       "Set DEFAULT_FRONTEND_VERSION to an exact version or disable frontend management.")
+            if require_pin:
+                raise ValueError(message)
+            warn(message)
+        else:
+            resolved = next(iter(pins))[2:]
+            (directory / "frontend-version.txt").write_text(resolved, encoding="utf-8")
+            print(f"Inherited ComfyUI frontend {resolved}")
+
+    # Keep version bounds in force for later node, MCP and repair transactions.
+    # Step 5 owns the full install. Steps 10/11 also enforce release pins and
+    # Comfy packages without turning every unpinned library into an upgrade.
+    constraints, managed, audit = [], [], []
+    for name, spec in requirements:
+        if name in preserved or name in ONNX_BUILDS or name == "nunchaku":
+            continue
+        if name == FRONTEND and not inherit:
+            continue
+        requirement = name + spec
+        if spec:
+            constraints.append(requirement)
+        # Specifier sets are unordered. An equality can coexist with exclusions,
+        # and a prefix match such as ==2.* is a range.
+        exact = any(part.startswith("==") and "*" not in part for part in spec.split(","))
+        if name not in {"torch", "torchvision", "torchaudio"} and (
+                name.startswith(("comfy-", "comfyui-")) or exact):
+            managed.append(requirement)
+        else:
+            audit.append(requirement)
+    if managed:
+        print("ComfyUI release packages: " + ", ".join(managed))
+        (directory / "comfy-pins.txt").write_text("\n".join(managed) + "\n", encoding="utf-8")
+    if constraints:
+        (directory / "comfy-constraints.txt").write_text("\n".join(constraints) + "\n", encoding="utf-8")
+    if audit and "13" in steps:
+        (directory / "comfy-audit.txt").write_text("\n".join(audit) + "\n", encoding="utf-8")
 
 
 def installed_onnx():
@@ -191,6 +383,20 @@ def write_media_repairs(audit_file, constraints_file, output_file, *preserved):
 
 # These distributions share a namespace, expose a lazy API, or have an empty
 # package initializer. Probe an import used by their callers.
+COMFY_IMPORTS = {
+    "comfyui-frontend-package": "comfyui_frontend_package",
+    "comfyui-workflow-templates": "comfyui_workflow_templates",
+    "comfyui-embedded-docs": "comfyui_embedded_docs",
+    "comfy-aimdo": "comfy_aimdo.control",
+    "comfy-kitchen": "comfy_kitchen",
+    "comfy-angle": "comfy_angle",
+    "transformers": "transformers:AutoTokenizer",
+    "tokenizers": "tokenizers:Tokenizer",
+    "huggingface-hub": "huggingface_hub:hf_hub_download",
+    "click": "click:command",
+    "aiohttp": "aiohttp.web",
+}
+
 MCP_IMPORTS = {
     "comfy-mcp": "comfy_mcp.server:main",
     "comfy-cli": "comfy_cli.__main__:main",
@@ -200,6 +406,7 @@ MCP_IMPORTS = {
 }
 
 CONFLICT_IMPORTS = {
+    **COMFY_IMPORTS,
     **MCP_IMPORTS,
     "cuda-bindings": "cuda.bindings.runtime",
     "google-ai-generativelanguage": "google.ai.generativelanguage",
@@ -209,6 +416,8 @@ CONFLICT_IMPORTS = {
     "inference-gpu": "inference:get_model",
     "inference-cli": "inference_cli.main",
     "nvidia-ml-py": "pynvml",
+    ONNX_CPU: "onnxruntime:InferenceSession",
+    ONNX_GPU: "onnxruntime:InferenceSession",
     "pillow": "PIL.Image",
     "protobuf": "google.protobuf.descriptor",
 }
@@ -296,16 +505,26 @@ def check_conflict_imports(report):
     if not names:
         print("  SKIP  No package names recognized in the uv report.")
         return False
+    # uv checks distribution names. The GPU wheel also supplies the CPU API,
+    # while the CPU wheel alone cannot provide CUDA.
+    if ONNX_CPU in names and installed_onnx() == {ONNX_GPU}:
+        print("  Testing the onnxruntime module from onnxruntime-gpu. "
+              "uv still reports the separate CPU distribution as missing.", flush=True)
+        names = sorted((set(names) - {ONNX_CPU}) | {ONNX_GPU})
     return check_package_imports(names, "Conflict imports")
 
 
-def check_package_imports(names, heading):
+def check_package_imports(names, heading, *, installed_only=False):
     results = {}
     passed = failed = skipped = 0
     for name in names:
         try:
             dist = distribution(name)
         except PackageNotFoundError:
+            if installed_only:
+                print(f"  SKIP  {name} - not installed", flush=True)
+                skipped += 1
+                continue
             print(f"  FAIL  {name} - distribution is missing", flush=True)
             failed += 1
             continue
@@ -567,8 +786,12 @@ def save_defaults(filename, platform, changes):
             elif section in ("settings", platform) and not stripped.startswith("#") and "=" in stripped:
                 key = stripped.split("=", 1)[0].strip().upper()
                 locations[section, key] = index
+        new_frontend = None
         for key, value in updates.items():
             index = locations.get((platform, key), locations.get(("settings", key)))
+            if index is None and key == "DEFAULT_FRONTEND_VERSION":
+                new_frontend = value
+                continue
             if index is None:
                 raise ValueError(f"Cannot find {key} in {path}")
             line = lines[index]
@@ -576,6 +799,14 @@ def save_defaults(filename, platform, changes):
             prefix, old = line.rstrip("\r\n").split("=", 1)
             if old.strip() != value:
                 lines[index] = f"{prefix}={value}{ending}"
+        # Insert only after updating existing lines, so their indexes stay valid.
+        if new_frontend and new_frontend.lower() != "inherit":
+            key = "DEFAULT_COMFYUI_VERSION"
+            index = locations.get((platform, key), locations.get(("settings", key)))
+            if index is None:
+                raise ValueError(f"Cannot find {key} in {path}")
+            ending = "\r\n" if lines[index].endswith("\r\n") else "\n"
+            lines.insert(index, f"DEFAULT_FRONTEND_VERSION={new_frontend}{ending}")
         result = "".join(lines).encode("utf-8")
         if result != original:
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
@@ -631,6 +862,20 @@ def main(command, *args):
         return 0
     if command == "verify":
         return 0 if verify_packages(args) else 1
+    if command == "latest-comfy":
+        resolved = latest_comfy_version()
+        Path(args[0], "comfy-version.txt").write_text(resolved, encoding="utf-8")
+        print(f"Latest stable ComfyUI release: v{resolved}")
+        return 0
+    if command == "prepare-comfy":
+        prepare_comfy(*args)
+        return 0
+    if command == "verify-audit":
+        directory, *pins = args
+        audit = Path(directory) / "comfy-audit.txt"
+        if audit.is_file():
+            pins.extend(audit.read_text(encoding="utf-8").splitlines())
+        return 0 if verify_packages(pins) else 1
     if command == "prepare-onnx":
         prepare_onnx(*args)
         return 0
@@ -639,6 +884,8 @@ def main(command, *args):
         return 0
     if command == "check-onnx":
         return 0 if check_onnx() else 1
+    if command == "check-comfy-imports":
+        return 0 if check_package_imports(COMFY_IMPORTS, "ComfyUI imports", installed_only=True) else 1
     if command == "media-repairs":
         write_media_repairs(*args)
         return 0

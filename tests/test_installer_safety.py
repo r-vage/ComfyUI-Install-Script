@@ -20,12 +20,12 @@ UV = shutil.which("uv")
 LINUX = sys.platform.startswith("linux") and shutil.which("bash")
 
 
-def wheel(root, name, files=None):
-    """Make two distributions able to own the same import, just like ONNX Runtime."""
-    stem = name.replace("-", "_") + "-1.0"
+def wheel(root, name, files=None, version="1.0"):
+    """Build an offline wheel, optionally sharing import paths with other distributions."""
+    stem = name.replace("-", "_") + "-" + version
     info = stem + ".dist-info"
     contents = {
-        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n",
+        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
         f"{info}/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
         **(files or {}),
     }
@@ -78,10 +78,134 @@ class SafetyTests(unittest.TestCase):
     def invoke(self, steps, pins="", backend="cpu", success=True):
         settings = re.sub(r"(?m)^PYTORCH_WHEEL_VARIANT=.*$", f"PYTORCH_WHEEL_VARIANT={backend}", self.settings)
         (self.root / "config").write_text(settings + "\n[packages]\n" + pins + "\n", encoding="utf-8")
-        result = subprocess.run(self.command, cwd=self.root, env=self.env, input=f"s\n{steps}\ny\n",
+        return self.run_installer(f"s\n{steps}\ny\n", success)
+
+    def run_installer(self, answers, success=True):
+        result = subprocess.run(self.command, cwd=self.root, env=self.env, input=answers,
                                 capture_output=True, text=True, errors="replace", timeout=45)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def check_release_pins(self, windows):
+        self.installer(windows)
+        self.settings = self.settings.replace("INSTALL_COMFYUI_FRONTEND=false", "INSTALL_COMFYUI_FRONTEND=true")
+        self.settings = self.settings.replace("MANAGE_PYTORCH=true", "MANAGE_PYTORCH=false")
+        self.settings = re.sub(r"(?m)^(SYMLINK_\w+)=true$", r"\1=false", self.settings)
+
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                           cwd=self.checkout, env=self.env, check=True, capture_output=True)
+
+        git("init")
+        requirements = self.checkout / "requirements.txt"
+        requirements.write_text("comfyui-frontend-package==1.0\ncomfy-aimdo==1.0\ncomfy-kitchen==1.0\n")
+        git("add", "requirements.txt")
+        git("commit", "-m", "selected release")
+        git("tag", "v0.48.0")
+        requirements.write_text("comfyui-frontend-package==2.0\ncomfy-aimdo==2.0\n")
+        git("commit", "-am", "initially checked out")
+        for name in ("comfyui-frontend-package", "comfy-aimdo"):
+            for version in ("1.0", "2.0"):
+                wheel(self.root, name, version=version)
+        preserve = "comfy-kitchen=-"
+        log = self.invoke("5,10,11", preserve)
+        self.assertIn("Inherited ComfyUI frontend 1.0", log)
+        self.assertTrue(list(self.envdir.rglob("comfyui_frontend_package-1.0.dist-info")))
+        self.assertTrue(list(self.envdir.rglob("comfy_aimdo-1.0.dist-info")))
+        self.assertFalse(list(self.envdir.rglob("comfy_kitchen-*.dist-info")))
+
+        # A node-only rerun must respect the release. A separate pinning run
+        # must re-read the checkout, including changes to non-frontend packages.
+        node = self.checkout / "custom_nodes" / "Example"
+        node.mkdir(parents=True, exist_ok=True)
+        (node / "requirements.txt").write_text("comfy-aimdo==2.0\n")
+        self.invoke("8", preserve)
+        self.assertTrue(list(self.envdir.rglob("comfy_aimdo-1.0.dist-info")))
+        requirements.write_text("comfyui-frontend-package==1.0\ncomfy-aimdo==2.0\n")
+        self.settings = self.settings.replace("DEFAULT_FRONTEND_VERSION=inherit", "DEFAULT_FRONTEND_VERSION=2.0")
+        self.invoke("5", preserve)
+        self.assertTrue(list(self.envdir.rglob("comfyui_frontend_package-2.0.dist-info")))
+        self.assertTrue(list(self.envdir.rglob("comfy_aimdo-2.0.dist-info")))
+        self.settings = self.settings.replace("DEFAULT_FRONTEND_VERSION=2.0", "DEFAULT_FRONTEND_VERSION=")
+        requirements.write_text("comfyui-frontend-package==1.0\ncomfy-aimdo==1.0\n")
+        self.invoke("11", preserve)
+        self.assertTrue(list(self.envdir.rglob("comfyui_frontend_package-1.0.dist-info")))
+        self.assertTrue(list(self.envdir.rglob("comfy_aimdo-1.0.dist-info")))
+
+        # Switch to an existing checkout in Easy mode without step 5. The
+        # pip-free environment must enforce active pins again on the Skip run.
+        selected = self.base / "ComfyUI_0.50.0"
+        selected.mkdir()
+        (selected / "requirements.txt").write_text(
+            "comfyui-frontend-package==2.0 ; python_version >= '3'\n"
+            "comfy-aimdo==2.0 ; python_version >= '3'\n"
+            "comfy-aimdo==1.0 ; python_version < '3'\n"
+            "exact-lib==1.0,!=2.0\noptional-lib==2.*\n"
+        )
+        wheel(self.root, "exact-lib")
+        defaults = [""] * (2 if windows else 3)  # Linux also prompts for the toolkit.
+        answers = ["e", "0.50.0", *defaults, "inherit", *([""] * 8), "11", "y", "y"]
+        self.run_installer("\n".join(answers) + "\n")
+        saved = (self.root / "config").read_text()
+        self.assertIn("DEFAULT_COMFYUI_VERSION=0.50.0\n", saved)
+        self.assertIn("DEFAULT_FRONTEND_VERSION=inherit\n", saved)
+        self.run_installer("s\n11\ny\n")
+        for package in ("comfyui_frontend_package-2.0", "comfy_aimdo-2.0", "exact_lib-1.0"):
+            self.assertTrue(list(self.envdir.rglob(package + ".dist-info")), package)
+        self.assertFalse(list(self.envdir.rglob("pip-*.dist-info")))
+        self.assertFalse(list(self.envdir.rglob("packaging-*.dist-info")))
+
+    @unittest.skipUnless(LINUX and UV and shutil.which("git"), "Linux, git and uv required")
+    def test_linux_release_pins(self):
+        self.check_release_pins(False)
+
+    @unittest.skipUnless(POWERSHELL and UV and shutil.which("git"), "PowerShell, git and uv required")
+    def test_windows_release_pins(self):
+        self.check_release_pins(True)
+
+    def check_offline_release_audit(self, windows):
+        self.installer(windows)
+        self.settings = self.settings.replace("INSTALL_COMFYUI_FRONTEND=false", "INSTALL_COMFYUI_FRONTEND=true")
+        site = Path(subprocess.check_output(
+            [self.python, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True
+        ).strip())
+        for module in ("torch", "torchvision", "torchaudio", "kornia"):
+            (site / f"{module}.py").touch()
+        wheel(self.root, "comfyui-frontend-package", {"comfyui_frontend_package/__init__.py": ""})
+        subprocess.run([UV, "pip", "install", "--python", self.python, "comfyui-frontend-package"],
+                       env=self.env, check=True, capture_output=True)
+        (self.checkout / "requirements.txt").write_text(
+            "comfyui-frontend-package==1.0 ; python_version >= '3'\n"
+            "absent-package>=2 ; python_version < '3'\n"
+        )
+        healthy = self.invoke("13")
+        self.assertIn("Inherited ComfyUI frontend 1.0", healthy)
+        self.assertIn("Run completed", healthy)
+        self.assertNotIn("Run completed with warnings", healthy)
+
+        # The only change is the missing checkout. A clean pip check must not
+        # hide a skipped release comparison in the final summary.
+        self.checkout.rename(self.base / "other-checkout")
+        log = self.invoke("13")
+        self.assertIn("Offline and missing", log)
+        self.assertIn("pip check is clean after curated repair", log)
+        self.assertIn("Run completed with warnings", log)
+
+        self.settings = self.settings.replace("DEFAULT_COMFYUI_VERSION=0.48.0", "DEFAULT_COMFYUI_VERSION=inherit")
+        log = self.invoke("13")
+        self.assertIn("Skipping the ComfyUI release comparison", log)
+        self.assertIn("Run completed with warnings", log)
+        self.assertNotIn("vinherit", log)
+        self.assertNotIn("ComfyUI_inherit", log)
+        self.assertIn("DEFAULT_COMFYUI_VERSION", self.invoke("11", success=False))
+
+    @unittest.skipUnless(LINUX and UV, "Linux Bash and uv required")
+    def test_linux_offline_release_audit(self):
+        self.check_offline_release_audit(False)
+
+    @unittest.skipUnless(POWERSHELL and UV, "PowerShell and uv required")
+    def test_windows_offline_release_audit(self):
+        self.check_offline_release_audit(True)
 
     def check_runtime(self, windows):
         self.installer(windows)
@@ -152,6 +276,8 @@ class SafetyTests(unittest.TestCase):
 
     def check_step_one(self, windows):
         self.installer(windows)
+        # A Python-only run never needs the release API, including when offline.
+        self.settings = self.settings.replace("DEFAULT_COMFYUI_VERSION=0.48.0", "DEFAULT_COMFYUI_VERSION=inherit")
         bindir = self.root / "pyenv/bin"
         bindir.mkdir(parents=True)
         self.env.update(PYENV_ROOT=str(bindir.parent), PATH=str(bindir) + os.pathsep + self.env["PATH"])

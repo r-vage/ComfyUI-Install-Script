@@ -15,7 +15,7 @@ https://github.com/welltop-cn/ComfyUI-TeaCache.git
 https://github.com/lldacing/ComfyUI_Patches_ll.git
 
 # Sampling & Scheduling
-https://github.com/r-vage/RES4LYF.git
+https://github.com/ClownsharkBatwing/RES4LYF.git
 https://github.com/mcmonkeyprojects/sd-dynamic-thresholding.git
 https://github.com/ChangeTheConstants/SeedVarianceEnhancer
 https://github.com/wildminder/ComfyUI-DyPE
@@ -36,11 +36,11 @@ https://github.com/filliptm/ComfyUI_Fill-Nodes.git
 https://github.com/shiimizu/ComfyUI-TiledDiffusion
 
 # Specialized Models
-https://github.com/r-vage/ComfyUI_PuLID_Flux_ll.git
+https://github.com/lldacing/ComfyUI_PuLID_Flux_ll.git
 https://github.com/kijai/ComfyUI-SUPIR.git
 https://github.com/lldacing/ComfyUI_BiRefNet_ll.git
 https://github.com/lbouaraba/comfyui-krea2edit.git
-https://github.com/capitan01R/ComfyUI-Krea2T-Enhancer.git
+https://github.com/r-vage/ComfyUI-Krea2T-Enhancer.git
 https://github.com/kijai/ComfyUI-SCAIL-Pose.git
 
 # Audio & Media
@@ -49,7 +49,7 @@ https://github.com/kijai/ComfyUI-MelBandRoFormer
 https://github.com/mattjohnpowell/comfyui-audio-expo
 
 # Video Processing
-https://github.com/r-vage/ComfyUI-LTXVideo.git
+https://github.com/Lightricks/ComfyUI-LTXVideo.git
 https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git
 https://github.com/Fannovel16/ComfyUI-Frame-Interpolation.git
 https://github.com/kijai/ComfyUI-GIMM-VFI

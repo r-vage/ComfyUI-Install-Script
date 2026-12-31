@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.3] - 2026-12-31
+
+### Changed
+
+- Both installers default to ComfyUI `0.50.0` and `DEFAULT_FRONTEND_VERSION=inherit`. A blank or omitted version also follows the checkout. Easy mode saves the selected release and frontend policy together on package and launcher reruns. Step 12 records the exact frontend in each launcher. Explicit frontend versions and preservation still work.
+- Set `DEFAULT_COMFYUI_VERSION=inherit` to resolve the latest stable GitHub release once per run for steps 5–13. Each checkout and launcher uses the resolved version. Easy mode preserves the automatic setting. An unavailable release lookup stops dependent installs and leaves audit-only runs with a warning.
+- Steps 10 and 11 enforce ComfyUI packages and exact library pins from the selected requirements. Wildcards constrain library versions. The installers evaluate environment markers even in pip-free environments with Python's bundled parser. For `0.50.0` the frontend is `1.62.3`, AIMDO is `0.6.2` and Kitchen is `0.2.45`.
+- With inheritance enabled and no local checkout, steps 10, 11 and 13 can look up the exact GitHub tag. Both installers reject incomplete downloads. Step 13 compares installed versions against the release and reports a warning in the run summary if it skips that comparison.
+- The shared package list now selects Transformers `5.20.2` for constrains Tokenizers, Hugging Face Hub and Click to compatible ranges. The minimum aiohttp version is now `3.11.8` to match ComfyUI.
+- Step 13 checks imports for the installed frontend, workflow templates, embedded docs, AIMDO, Kitchen, ANGLE, Transformers, Tokenizers, Hugging Face Hub, Click and aiohttp even when `uv pip check` reports no conflicts.
+
+### Fixed
+
+- Step 7 clones RES4LYF, ComfyUI_PuLID_Flux_ll and ComfyUI-LTXVideo from their original repositories. It uses the `r-vage` fork of ComfyUI-Krea2T-Enhancer because the original repository is unavailable.
+- When only `onnxruntime-gpu` is installed, step 13 tests the shared `onnxruntime.InferenceSession` import from that build. Packages declaring the CPU distribution still appear in the dependency report without causing a false import failure.
+
 ## [0.15.2] - 2026-12-27
 
 ### Fixed

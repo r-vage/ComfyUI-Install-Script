@@ -92,6 +92,7 @@ foreach ($key in $settingKeys) {
     if (($key -eq "BASE_PATH" -or $key -like "USER_*_PATH") -and $value -match '^([''"])(.*)\1$') {
         $value = $Matches[2]
     }
+    if ($key -eq "DEFAULT_FRONTEND_VERSION" -and -not $value) { $value = "inherit" }
     if ($key -match '^(SYMLINK_|INSTALL_|MANAGE_|PIN_FRONTEND_VERSION_IN_ALIAS$|CREATE_LAUNCHER_FILES$|USE_CUSTOM_SHARED_PATHS$)') {
         if ($value -notin @("true","false")) { throw "$SettingsFile - $key must be true or false" }
         $value = $value -eq "true"
@@ -923,7 +924,7 @@ if ($CONFIG_MODE -eq "easy") {
             catch { Write-Warn $_.Exception.Message }
         }
     }
-    $INPUT_COMFYUI_VERSION = Read-Default "ComfyUI version" $DEFAULT_COMFYUI_VERSION
+    $INPUT_COMFYUI_VERSION = Read-Default "ComfyUI version (inherit for the latest stable release)" $DEFAULT_COMFYUI_VERSION
     if ($INPUT_COMFYUI_VERSION -eq "-") {
         $Manage.Comfy = $false
         $INPUT_COMFYUI_VERSION = $DEFAULT_COMFYUI_VERSION
@@ -938,7 +939,7 @@ if ($CONFIG_MODE -eq "easy") {
     switch (Read-Policy "Manage ComfyUI frontend package" $INSTALL_COMFYUI_FRONTEND) {
         "true" {
             $INSTALL_COMFYUI_FRONTEND = $true
-            $INPUT_FRONTEND_VERSION = Read-Default "Frontend version" $DEFAULT_FRONTEND_VERSION
+            $INPUT_FRONTEND_VERSION = Read-Default "Frontend version (inherit from ComfyUI or enter a version)" $DEFAULT_FRONTEND_VERSION
             if ($INPUT_FRONTEND_VERSION -eq "-") {
                 $Manage.Frontend = $false
                 $INPUT_FRONTEND_VERSION = $DEFAULT_FRONTEND_VERSION
@@ -1013,8 +1014,17 @@ $USER_OUTPUT_PATH = Resolve-SharedPath $USER_OUTPUT_PATH "output" $SYMLINK_OUTPU
 $USER_USERDATA_PATH = Resolve-SharedPath $USER_USERDATA_PATH "user" $SYMLINK_USER
 $USER_CUSTOM_NODES_PATH = Resolve-SharedPath $USER_CUSTOM_NODES_PATH "custom_nodes" $SYMLINK_CUSTOM_NODES
 
-$COMFYUI_VERSION = "v$INPUT_COMFYUI_VERSION"
-$COMFYUI_DIR_NAME = "ComfyUI_$INPUT_COMFYUI_VERSION"
+# Save the user's choice separately from the concrete release used by this run.
+$COMFYUI_VERSION = ""
+$COMFYUI_DIR = ""
+function Set-ComfyRelease([string]$Version) {
+    $script:COMFYUI_VERSION = "v$Version"
+    $script:COMFYUI_DIR_NAME = "ComfyUI_$Version"
+    $script:COMFYUI_DIR = Join-Path $COMFYUI_PARENT_DIR $COMFYUI_DIR_NAME
+}
+if ($INPUT_COMFYUI_VERSION -eq "inherit") { $INPUT_COMFYUI_VERSION = "inherit" }
+else { Set-ComfyRelease $INPUT_COMFYUI_VERSION }
+if ($INPUT_FRONTEND_VERSION -eq "inherit") { $INPUT_FRONTEND_VERSION = "inherit" }
 $COMFYUI_FRONTEND_VERSION = $INPUT_FRONTEND_VERSION
 $COMFYUI_ALIAS = $INPUT_ALIAS
 $COMFYUI_WAS_CLONED = $false
@@ -1033,14 +1043,16 @@ function Get-UvFileOptions([string]$Flag, [string]$Paths) {
 }
 $uvPolicyArgs += @(Get-UvFileOptions "--constraint" $env:UV_CONSTRAINT)
 $managedPins = @($packagePins)
-if ($Manage.Frontend -and $INSTALL_COMFYUI_FRONTEND) {
+if (-not $Manage.Frontend -or -not $INSTALL_COMFYUI_FRONTEND) {
+    $packageExcludes += "comfyui-frontend-package"
+} elseif ($INPUT_FRONTEND_VERSION -ne "inherit") {
     $frontendPin = "comfyui-frontend-package==$COMFYUI_FRONTEND_VERSION"
     $managedPins += $frontendPin
     $frontendFile = Join-Path $RunTemp "frontend.txt"
     [IO.File]::WriteAllLines($frontendFile, [string[]]@($frontendPin))
     $uvPolicyArgs += @(Get-UvFileOptions "--overrides" $env:UV_OVERRIDE)
     $uvPolicyArgs += @("--overrides", $frontendFile)
-} else { $packageExcludes += "comfyui-frontend-package" }
+}
 if (-not $Manage.Torch) { $packageExcludes += @("torch", "torchvision", "torchaudio") }
 $uvPolicyArgs += @(Get-UvFileOptions "--excludes" $env:UV_EXCLUDE)
 $mcpPolicyArgs = @($uvPolicyArgs)
@@ -1103,8 +1115,13 @@ function Get-SharingSummary {
 
 Write-Host "------------------------------------------" -ForegroundColor DarkGray
 Write-Host "Resolved configuration ($CONFIG_MODE):"
-Write-Host "  ComfyUI Version: $(if ($Manage.Comfy) { $COMFYUI_VERSION } else { "Preserved (location uses $COMFYUI_DIR_NAME)" })"
-Write-Host "  ComfyUI Frontend: $(if (-not $Manage.Frontend) { "Preserved" } elseif ($INSTALL_COMFYUI_FRONTEND) { $COMFYUI_FRONTEND_VERSION } else { "Unmanaged" })"
+$releaseLabel = if ($COMFYUI_VERSION) { $COMFYUI_VERSION } else { "latest stable release (inherit)" }
+Write-Host "  ComfyUI Version: $(if ($Manage.Comfy) { $releaseLabel } else { "Preserved (location uses $releaseLabel)" })"
+$frontendSummary = if (-not $Manage.Frontend) { "Preserved" }
+    elseif (-not $INSTALL_COMFYUI_FRONTEND) { "Unmanaged" }
+    elseif ($INPUT_FRONTEND_VERSION -eq "inherit") { "inherit from $releaseLabel requirements.txt" }
+    else { $COMFYUI_FRONTEND_VERSION }
+Write-Host "  ComfyUI Frontend: $frontendSummary"
 Write-Host "  Python Version: $(if ($Manage.Python) { $PYTHON_VERSION } else { "Preserved" })"
 if ($Manage.Torch) {
     Write-Host "  Hardware Backend: $HARDWARE_BACKEND"
@@ -1118,7 +1135,7 @@ Write-Host "  Nunchaku: $(if (-not $Manage.Nunchaku) { "Preserved" } elseif ($IN
 Write-Host "  PowerShell: $($PSVersionTable.PSVersion.ToString())"
 Write-Host ""
 Write-Host "  Base Path: $BASE_PATH"
-Write-Host "  ComfyUI Location: $COMFYUI_PARENT_DIR\$COMFYUI_DIR_NAME"
+if ($COMFYUI_DIR) { Write-Host "  ComfyUI Location: $COMFYUI_DIR" }
 Write-Host "  Virtual Env: $VENV_PATH"
 Write-Host "  Launch alias: $(if ($Manage.Launcher) { $COMFYUI_ALIAS } else { "Preserved" })"
 if ($Manage.Launcher) { Write-Host "  Create standalone launcher files: $CREATE_LAUNCHER_FILES" }
@@ -1163,16 +1180,19 @@ function Save-InstallerDefaults {
     if ((Read-Host "Save successful choices in config? (y/N)") -notmatch '^[Yy]$') { return }
     $updates = @{}
     if (($Steps[2] -or $Steps[11]) -and $Manage.Torch) { $updates.PYTORCH_WHEEL_VARIANT = $PYTORCH_WHEEL_VARIANT }
+    # Keep the selected release and frontend policy together on package and launcher reruns.
+    $saveRelease = $Steps[5] -or $Steps[10] -or $Steps[11] -or $Steps[12] -or
+        (Test-Path -LiteralPath (Join-Path $RunTemp "comfy-constraints.txt"))
+    if ($saveRelease -and $Manage.Comfy) { $updates.DEFAULT_COMFYUI_VERSION = $INPUT_COMFYUI_VERSION }
     if ($Steps[5]) {
-        if ($Manage.Comfy) { $updates.DEFAULT_COMFYUI_VERSION = $INPUT_COMFYUI_VERSION }
         foreach ($pair in @(@("Models","MODELS"), @("Input","INPUT"), @("Output","OUTPUT"), @("User","USER"), @("Nodes","CUSTOM_NODES"))) {
             $key = "SYMLINK_" + $pair[1]
             if ($Manage[$pair[0]]) { $updates[$key] = Get-Variable $key -ValueOnly }
         }
     }
-    if (($Steps[2] -or $Steps[4] -or $Steps[5] -or $Steps[8] -or $Steps[10] -or $Steps[11]) -and $Manage.Frontend) {
+    if (($Steps[2] -or $Steps[4] -or $Steps[8] -or $saveRelease) -and $Manage.Frontend) {
         $updates.INSTALL_COMFYUI_FRONTEND = $INSTALL_COMFYUI_FRONTEND
-        if ($INSTALL_COMFYUI_FRONTEND) { $updates.DEFAULT_FRONTEND_VERSION = $COMFYUI_FRONTEND_VERSION }
+        if ($INSTALL_COMFYUI_FRONTEND) { $updates.DEFAULT_FRONTEND_VERSION = $INPUT_FRONTEND_VERSION }
     }
     if ($Steps[3] -and $Manage.Nunchaku) { $updates.INSTALL_NUNCHAKU = $INSTALL_NUNCHAKU }
     if ($Steps[12] -and $Manage.Launcher) {
@@ -1307,11 +1327,13 @@ if ($needsVenv -and -not $Steps[1] -and -not (Test-Path -LiteralPath $activateSc
 }
 
 $needsComfy = @((7, 8, 9, 12) | Where-Object { $Steps[$_] }).Count -gt 0
-$COMFYUI_DIR = Join-Path $COMFYUI_PARENT_DIR $COMFYUI_DIR_NAME
-if ($needsComfy -and -not $Steps[5] -and -not (Test-Path -LiteralPath $COMFYUI_DIR) -and
-    $env:COMFY_INSTALLER_TEST_COMFYUI_PRESENT -ne "1") {
-    throw "Selected steps require an existing ComfyUI checkout at $COMFYUI_DIR because step 5 was omitted."
+function Assert-SelectedCheckout {
+    if ($needsComfy -and -not $Steps[5] -and -not (Test-Path -LiteralPath $COMFYUI_DIR) -and
+        $env:COMFY_INSTALLER_TEST_COMFYUI_PRESENT -ne "1") {
+        throw "Selected steps require an existing ComfyUI checkout at $COMFYUI_DIR. Include step 5 to install it."
+    }
 }
+if ($COMFYUI_DIR) { Assert-SelectedCheckout }
 
 # Display selected steps
 Write-Host ""
@@ -1355,7 +1377,6 @@ if ($env:COMFY_INSTALLER_TEST_MODE -eq "1") {
 # ============================================
 # Activate an existing venv for environment-dependent steps when step 1 is omitted
 # ============================================
-$COMFYUI_DIR = Join-Path $COMFYUI_PARENT_DIR $COMFYUI_DIR_NAME
 $ACTIVATE_SCRIPT = Join-Path $VENV_PATH "Scripts\Activate.ps1"
 $venvDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($VENV_PATH)
 $venvPython = Join-Path $venvDirectory "Scripts\python.exe"
@@ -1533,6 +1554,24 @@ else {
 
 # Ensure UV_LINK_MODE is set for all steps
 $env:UV_LINK_MODE = "copy"
+
+# A fresh install first needs Python. Steps 1-4 alone need no release lookup.
+if ($INPUT_COMFYUI_VERSION -eq "inherit") {
+    $releaseRequired = $Steps[5] -or $Steps[6] -or $needsComfy -or $Steps[10] -or $Steps[11]
+    if ($releaseRequired -or $Steps[13]) {
+        $CurrentStep = "ComfyUI release selection"
+        Invoke-LoggedInstallerSupport latest-comfy $RunTemp
+        if ($LASTEXITCODE -eq 0) {
+            Set-ComfyRelease ([IO.File]::ReadAllText((Join-Path $RunTemp "comfy-version.txt")))
+            Write-Host "ComfyUI Location: $COMFYUI_DIR"
+            Assert-SelectedCheckout
+        } elseif ($releaseRequired) {
+            throw "Could not determine the latest stable ComfyUI release."
+        } else {
+            Write-Warn "Skipping the ComfyUI release comparison. Continuing the environment audit."
+        }
+    }
+}
 
 # ============================================================================
 # Inspect unmanaged versions only when selected dependency work needs exact
@@ -1716,8 +1755,6 @@ if ($Steps[5]) {
 
     Write-Header "[5/13] Installing ComfyUI Core"
 
-    $COMFYUI_DIR = Join-Path $COMFYUI_PARENT_DIR $COMFYUI_DIR_NAME
-
     if (-not (Test-Path -LiteralPath (Join-Path $COMFYUI_DIR ".git"))) {
         Write-Step "Cloning ComfyUI repository to $COMFYUI_DIR..."
         if (-not (Test-Path -LiteralPath $COMFYUI_PARENT_DIR)) {
@@ -1781,7 +1818,37 @@ if ($Steps[5]) {
             Pop-Location
         }
     }
+}
 
+# Read the selected checkout only after step 5 has switched versions.
+$comfySteps = @((5, 6, 8, 9, 10, 11) | Where-Object { $Steps[$_] })
+if ($Steps[12] -and $Manage.Frontend -and $INSTALL_COMFYUI_FRONTEND -and $PIN_FRONTEND_VERSION_IN_ALIAS -and
+    $INPUT_FRONTEND_VERSION -eq "inherit") {
+    $comfySteps += 12
+}
+if ($Steps[13]) { $comfySteps += 13 }
+if ($comfySteps.Count -and $COMFYUI_VERSION) {
+    $CurrentStep = "step $($comfySteps[0])"
+    $checkoutPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($COMFYUI_DIR)
+    Invoke-LoggedInstallerSupport prepare-comfy $checkoutPath $COMFYUI_VERSION $RunTemp $INPUT_FRONTEND_VERSION @comfySteps
+    if ($LASTEXITCODE -ne 0) { throw "Could not resolve ComfyUI $COMFYUI_VERSION requirements." }
+    if (Test-Path -LiteralPath (Join-Path $RunTemp "comfy-warning")) { $RunWarnings = $true }
+    $resolvedFrontend = Join-Path $RunTemp "frontend-version.txt"
+    if (Test-Path -LiteralPath $resolvedFrontend) {
+        $COMFYUI_FRONTEND_VERSION = [IO.File]::ReadAllText($resolvedFrontend)
+    }
+    $comfyConstraints = Join-Path $RunTemp "comfy-constraints.txt"
+    if (Test-Path -LiteralPath $comfyConstraints) {
+        $uvPolicyArgs += @("--constraint", $comfyConstraints)
+        $mcpPolicyArgs += @("--constraint", $comfyConstraints)
+    }
+    $comfyPins = Join-Path $RunTemp "comfy-pins.txt"
+    if (Test-Path -LiteralPath $comfyPins) {
+        $managedPins += @([IO.File]::ReadAllLines($comfyPins))
+    }
+}
+
+if ($Steps[5]) {
     # Install ComfyUI base requirements
     Write-Host ""
     Write-Step "Installing ComfyUI dependencies..."
@@ -1799,8 +1866,6 @@ if ($Steps[5]) {
 # ============================================================================
 
 Write-Header "Configuring Shared and Local Directories"
-
-$COMFYUI_DIR = Join-Path $COMFYUI_PARENT_DIR $COMFYUI_DIR_NAME
 
 if ($Steps[5] -and $Manage.Models) { Set-ComfyDirectorySharing -Name "Models" -LocalPath (Join-Path $COMFYUI_DIR "models") -SharedPath $USER_MODELS_PATH -Enabled $SYMLINK_MODELS -NewInstall $COMFYUI_WAS_CLONED }
 if ($Steps[5] -and $Manage.Input) { Set-ComfyDirectorySharing -Name "Input" -LocalPath (Join-Path $COMFYUI_DIR "input") -SharedPath $USER_INPUT_PATH -Enabled $SYMLINK_INPUT -NewInstall $COMFYUI_WAS_CLONED }
@@ -1832,7 +1897,6 @@ if ($Steps[7]) {
 
     Write-Header "[7/13] Cloning Custom Nodes"
 
-    $COMFYUI_DIR = Join-Path $COMFYUI_PARENT_DIR $COMFYUI_DIR_NAME
     $CUSTOM_NODES_DIR = Join-Path $COMFYUI_DIR "custom_nodes"
 
     if (-not (Test-Path -LiteralPath $CUSTOM_NODES_DIR)) {
@@ -1853,7 +1917,6 @@ if ($Steps[8]) {
 
     Write-Header "[8/13] Installing Custom Node Dependencies"
 
-    $COMFYUI_DIR = Join-Path $COMFYUI_PARENT_DIR $COMFYUI_DIR_NAME
     $CUSTOM_NODES_DIR = Join-Path $COMFYUI_DIR "custom_nodes"
 
 
@@ -1977,8 +2040,6 @@ if ($Steps[12]) {
     $CurrentStep = "step 12"
 
     Write-Header "[12/13] Configuring PowerShell Aliases"
-
-    $COMFYUI_DIR = Join-Path $COMFYUI_PARENT_DIR $COMFYUI_DIR_NAME
 
     $pythonLiteral = Quote-LauncherValue "$VENV_PATH\Scripts\python.exe"
     $activateLiteral = Quote-LauncherValue "$VENV_PATH\Scripts\Activate.ps1"
@@ -2247,6 +2308,8 @@ if ($Steps[13]) {
     }
     Invoke-LoggedInstallerSupport check-onnx
     if ($LASTEXITCODE -ne 0) { Write-Warn "ONNX Runtime import or provider verification failed." }
+    Invoke-LoggedInstallerSupport check-comfy-imports
+    if ($LASTEXITCODE -ne 0) { Write-Warn "One or more installed ComfyUI dependencies failed to import." }
     if (Test-DistributionInstalled "sageattention") {
         if ((Test-ModernSageAttention) -and (Test-SageAttention)) { Write-Success "SageAttention verification" }
         elseif (Test-SageAttentionFallback) {
@@ -2273,8 +2336,8 @@ if ($Steps[13]) {
         if ($LASTEXITCODE -ne 0) { Write-Warn "One or more conflict imports failed or could not be checked." }
     }
 
-    & "$VENV_PATH\Scripts\python.exe" $Support verify @managedPins
-    if ($LASTEXITCODE -ne 0) { Write-Warn "Installed packages differ from config. Step 11 enforces the listed packages." }
+    Invoke-LoggedInstallerSupport verify-audit $RunTemp @managedPins
+    if ($LASTEXITCODE -ne 0) { Write-Warn "Installed packages differ from config or ComfyUI requirements. Check steps 5 and 11." }
     $mcpAuditArgs = @()
     if ($Steps[6]) { $mcpAuditArgs += "--required" }
     Invoke-LoggedInstallerSupport check-comfy-mcp @mcpAuditArgs
@@ -2295,7 +2358,6 @@ if ($Steps[13]) {
 # ============================================================================
 # Installation Complete
 # ============================================================================
-$COMFYUI_DIR = Join-Path $COMFYUI_PARENT_DIR $COMFYUI_DIR_NAME
 
 Write-Host ""
 Write-Host ("=" * 67) -ForegroundColor Green
@@ -2320,8 +2382,10 @@ Write-ComfyDirectoryState -Name "Input" -Path (Join-Path $COMFYUI_DIR "input") -
 Write-ComfyDirectoryState -Name "Output" -Path (Join-Path $COMFYUI_DIR "output") -Enabled $SYMLINK_OUTPUT
 Write-ComfyDirectoryState -Name "User Data" -Path (Join-Path $COMFYUI_DIR "user") -Enabled $SYMLINK_USER
 Write-ComfyDirectoryState -Name "Custom Nodes" -Path (Join-Path $COMFYUI_DIR "custom_nodes") -Enabled $SYMLINK_CUSTOM_NODES
-} else {
+} elseif ($COMFYUI_DIR) {
     Write-Host "ComfyUI Checkout: not modified (configured location: $COMFYUI_DIR)"
+} else {
+    Write-Host "ComfyUI checkout unchanged."
 }
 Write-Host ""
 Write-Host "Available start methods for the configured checkout:"
@@ -2343,7 +2407,7 @@ if ($profilePaths -and (Select-String -LiteralPath $profilePaths -Pattern "^func
     Write-Host "  Venv alias: envact"
 }
 Write-Host "  Manual activation:" -ForegroundColor White
-if ((Test-Path -LiteralPath (Join-Path $VENV_PATH "Scripts\python.exe")) -and (Test-Path -LiteralPath (Join-Path $COMFYUI_DIR "main.py"))) {
+if ($COMFYUI_DIR -and (Test-Path -LiteralPath (Join-Path $VENV_PATH "Scripts\python.exe")) -and (Test-Path -LiteralPath (Join-Path $COMFYUI_DIR "main.py"))) {
     try {
         if (-not $Steps[12]) { $argumentLiterals = @(Get-LauncherArguments) }
         $activate = Quote-LauncherValue "$VENV_PATH\Scripts\Activate.ps1"
